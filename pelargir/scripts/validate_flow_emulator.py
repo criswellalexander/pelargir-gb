@@ -2,14 +2,16 @@
 Validates a trained flow emulator (either flow base) against the simulator at held-out contexts: n_sim
 simulator realizations and n_flow flow samples per context, compared per band (N_res moments and
 two-sample KS) and per bin (in the flows' variable x = log10(S_gw + C): mean offset in units of the
-simulator scatter, and scatter ratio; and the probability that S_gw = 0), and over the full band
-(total N_res moments and KS). Also reports the mean log_prob of simulator realizations and of flow
-samples (equal in expectation if the flow is right), the Gauss-Legendre convergence of log_prob in
-n_quad (rows with S_gw > 0) and the scrambled-Sobol convergence for rows with zero bins.
+simulator scatter, and scatter ratio; and the slab probability, P(S_gw <= S_cut), i.e. P(S_gw = 0) for
+'offset' emulators), and over the full band (total N_res moments and KS). Simulator S_gw <= S_cut is
+set to 0 first (flows.data.censor_slab), which is all an emulator with that cutoff can emit. Also
+reports the mean log_prob of simulator realizations and of flow samples (equal in expectation if the
+flow is right), the Gauss-Legendre convergence of log_prob in n_quad (rows above the slab) and the
+scrambled-Sobol convergence for rows with slab bins.
 
 Figures per validation point i: point_{i}.png (N_res and x per band; at most 12 bands, evenly spaced),
 point_{i}_spectrum.png (full-band S_gw + C against f, log-log, simulator and flow medians with 68%
-and 95% bands, over the LISA noise and C; below, P(S_gw = 0) per bin, simulator and flow) and
+and 95% bands, over the LISA noise and C; below, the slab probability per bin, simulator and flow) and
 point_{i}_nres.png (total N_res histograms).
 
 Usage (with pelargir installed; or run this file with python)
@@ -44,11 +46,12 @@ def point_title(i, L, rho, lam):
             + '\n' + r'$\Lambda = [{}]$'.format(', '.join('{:g}'.format(v) for v in L)))
 
 
-def plot_spectrum(path, fs, S_sim, S_flow, noise, floor, title):
+def plot_spectrum(path, fs, S_sim, S_flow, noise, floor, title, cutoff_frac=0.0):
     '''
 
     Full-band S_gw + C against f (log-log; C the flows' floor, so zero-foreground draws sit at C): median, 68%
-    and 95% bands of the simulator and the flow, over the noise; below, P(S_gw = 0) per bin for both.
+    and 95% bands of the simulator and the flow, over the noise; below, the slab probability per bin for
+    both, P(S_gw = 0) of the censored spectra (= P(S_gw <= S_cut) of the uncensored simulator).
 
     Arguments
     ------------------------------
@@ -61,9 +64,11 @@ def plot_spectrum(path, fs, S_sim, S_flow, noise, floor, title):
     noise : numpy.ndarray
     	(Nf',) LISA noise PSD.
     floor : float
-    	C [1/Hz] (0 for a pre-Stage-3 emulator).
+    	C [1/Hz] (0 for a v2 emulator).
     title : str
     	Figure title.
+    cutoff_frac : float
+    	The emulator's S_cut/C; 0 labels the slab probability P(S_gw = 0). (Default: 0.0)
 
     Returns
     ------------------------------
@@ -75,8 +80,12 @@ def plot_spectrum(path, fs, S_sim, S_flow, noise, floor, title):
     fig, (ax, ax1) = plt.subplots(2, 1, figsize=(6.4, 5.6), sharex=True, gridspec_kw=dict(height_ratios=[2.2, 1]))
     ## the noise sits beneath the GW spectra
     ax.loglog(fs, noise, ls='--', color='0.5', lw=1.2, label='LISA noise', zorder=1)
+    ## S_cut is a small fraction of C, so one line marks both C and the slab (C + S_cut is indistinguishable)
+    p_label = (r'$P(S_{\rm GW} \leq S_{\rm cut})$' if cutoff_frac > 0 else r'$P(S_{\rm GW} = 0)$')
     if floor > 0:
-        ax.axhline(floor, color='0.3', ls=':', lw=1, label=r'$C$ ($S_{\rm GW} = 0$)', zorder=1)
+        c_label = (r'$C$ ($S_{\rm GW} \leq S_{\rm cut} = $' + '{:g}'.format(cutoff_frac) + r'$\,C$)' if cutoff_frac > 0
+                   else r'$C$ ($S_{\rm GW} = 0$)')
+        ax.axhline(floor, color='0.3', ls=':', lw=1, label=c_label, zorder=1)
     for k, (S, label, color) in enumerate(((S_sim, 'sim', 'C0'), (S_flow, 'flow', 'C1'))):
         q = np.nanpercentile(S + floor, [2.5, 16, 50, 84, 97.5], axis=0)
         ax.fill_between(fs, q[0], q[4], color=color, alpha=0.15, lw=0, zorder=2 + k)
@@ -87,7 +96,7 @@ def plot_spectrum(path, fs, S_sim, S_flow, noise, floor, title):
     ax.legend(fontsize=9)
     ax.set_title(title, fontsize=12)
     ax1.set_xlabel('f [Hz]')
-    ax1.set_ylabel(r'$P(S_{\rm GW} = 0)$')
+    ax1.set_ylabel(p_label)
     ax1.set_ylim(-0.05, 1.05)
     ax1.legend(fontsize=8)
     fig.tight_layout()
@@ -137,14 +146,16 @@ def main(args):
                                         progress=not args.quiet)
     noise = lisa_noise_psd(em.fs, cpu=True)
     ## C of the flows' variable x = log10(S_gw + C)
-    floor = float(em.floor)
-    logger.info("emulator: %d bands on %d bins up to %.3g Hz, floor C = %.4g", len(em.bands), em.fs.size, em.fs[-1], floor)
+    floor, cutoff_frac = float(em.floor), float(em.cutoff_frac)
+    logger.info("emulator: %d bands on %d bins up to %.3g Hz, floor C = %.4g, zero handling %s (S_cut = %g C)",
+                len(em.bands), em.fs.size, em.fs[-1], floor, em.zero_handling, cutoff_frac)
 
     rows = []
     for i, (L, rho, lam) in enumerate(progress_bar(POINTS, desc='validation points', unit='point')):
         c_sim = np.repeat(contexts[i:i+1], args.n_sim, axis=0)
         N_sim = np.stack([nres_f[i][:, b.slice].sum(axis=1) for b in em.bands], axis=1)
-        S_sim = psd[i]
+        ## simulator values in the slab are what the emulator emits as 0
+        S_sim = flow_data.censor_slab(psd[i], floor, cutoff_frac)
         N_flow, S_flow = em.sample(np.repeat(contexts[i:i+1], args.n_flow, axis=0))
         lp_sim = em.log_prob(c_sim, N_sim, S_sim, n_quad=args.n_quad)
         lp_flow = em.log_prob(c_sim[:args.n_sim], N_flow[:args.n_sim], S_flow[:args.n_sim], n_quad=args.n_quad)
@@ -152,7 +163,7 @@ def main(args):
                                                      progress=not args.quiet)
         ## rows with zero bins: the joint scrambled-Sobol integral, against 4096 points
         qerr, k_ok = flow_data.qmc_convergence(em, c_sim[:20], N_sim[:20], S_sim[:20], progress=not args.quiet)
-        ## probability of a zero-foreground bin, simulator and flow
+        ## slab probability per bin (P(S_gw <= S_cut) of the simulator), simulator and flow
         z_sim, z_flow = np.mean(S_sim == 0, axis=0), np.mean(S_flow == 0, axis=0)
         for j, b in enumerate(em.bands):
             ls, lf = flow_data.log10_shifted(S_sim[:, b.slice], floor), flow_data.log10_shifted(S_flow[:, b.slice], floor)
@@ -179,7 +190,7 @@ def main(args):
                         N_total_ks=float(ss.ks_2samp(Nt_sim, Nt_flow).statistic),
                         zero_frac_max_abs_diff=float(np.max(np.abs(z_flow - z_sim))), n_qmc_converged=k_ok)
         logger.info("point %d (rho=%g, lambda=%.0e): <log p> sim %.2f, flow %.2f (se %.2f); n_quad ok %s, n_qmc ok %s; "
-                    "max |P(S=0) flow - sim| %.3f", i, rho, lam, lp_sim.mean(), lp_flow.mean(), rows[-1]['lp_diff_se'],
+                    "max |P(slab) flow - sim| %.3f", i, rho, lam, lp_sim.mean(), lp_flow.mean(), rows[-1]['lp_diff_se'],
                     n_ok, k_ok, rows[-1]['zero_frac_max_abs_diff'])
 
         ## at most 12 bands, evenly spaced, so a full-band emulator still gives a readable figure
@@ -206,7 +217,8 @@ def main(args):
         plt.close(fig)
 
         title = point_title(i, L, rho, lam)
-        plot_spectrum(os.path.join(args.outdir, 'point_{}_spectrum.png'.format(i)), em.fs, S_sim, S_flow, noise, floor, title)
+        plot_spectrum(os.path.join(args.outdir, 'point_{}_spectrum.png'.format(i)), em.fs, S_sim, S_flow, noise, floor, title,
+                      cutoff_frac)
         r = rows[-1]
         plot_total_nres(os.path.join(args.outdir, 'point_{}_nres.png'.format(i)), Nt_sim, Nt_flow,
                         title + "\n" + r"sim ${:.0f} \pm {:.0f}$, flow ${:.0f} \pm {:.0f}$, KS ${:.3f}$".format(

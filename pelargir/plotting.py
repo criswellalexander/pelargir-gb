@@ -969,13 +969,14 @@ def plot_trace(path, theta, ln_post, truth, names):
     plt.close(fig)
 
 
-def plot_spectrum(path, fs, S, truth_S, data_psd, noise):
+def plot_spectrum(path, fs, S, truth_S, data_psd, noise, s_cut=0.0):
     '''
 
-    S_gw posterior against the truth, the data and the noise, in S_gw (flows Stage 3: S_gw can be 0).
+    S_gw posterior against the truth, the data and the noise, in S_gw (S_gw can be 0).
     Top: posterior quantiles on log axes, with quantiles that are exactly 0 clipped to the bottom of the
-    axis and marked; middle: the posterior probability that S_gw = 0 in each bin; bottom: the posterior
-    relative to the truth, in units of the noise. Bins where the true S_gw is 0 are marked in every panel.
+    axis and marked; middle: the posterior probability that S_gw = 0 (= P(S_gw <= S_cut) for an
+    'offset-cutoff' emulator) in each bin; bottom: the posterior relative to the truth, in units of the
+    noise. Bins where the true S_gw is 0 (<= S_cut, compared as 0) are marked in every panel.
 
     Arguments
     ------------------------------
@@ -987,6 +988,8 @@ def plot_spectrum(path, fs, S, truth_S, data_psd, noise):
     	(n, Nf') S_gw samples [1/Hz], >= 0.
     truth_S, data_psd, noise : numpy.ndarray
     	(Nf',) true S_gw (>= 0), observed total PSD and noise PSD [1/Hz].
+    s_cut : float
+    	The emulator's S_cut = cutoff_frac*C [1/Hz]; 0 for 'offset'. (Default: 0.0)
 
     Returns
     ------------------------------
@@ -996,7 +999,10 @@ def plot_spectrum(path, fs, S, truth_S, data_psd, noise):
     S = np.asarray(S)
     q = np.percentile(S, [2.5, 16, 50, 84, 97.5], axis=0)
     p0 = np.mean(S == 0, axis=0)
-    zt = np.asarray(truth_S) == 0
+    ## true S_gw in the slab is compared as 0 (the posterior is exactly 0 or above S_cut)
+    zt = np.asarray(truth_S) <= s_cut
+    truth_S = np.where(zt, 0.0, truth_S)
+    zero = r'\leq S_{\rm cut}' if s_cut > 0 else '= 0'
     fig, (ax, ax1, ax2) = plt.subplots(3, 1, figsize=(6.8, 8.0), sharex=True, gridspec_kw=dict(height_ratios=[2.2, 0.8, 1]))
     ## log axes: zero quantiles are drawn at a floor below every positive value, and marked there
     pos = np.concatenate([q[q > 0], np.asarray(truth_S)[~zt], np.asarray(noise)])
@@ -1011,7 +1017,7 @@ def plot_spectrum(path, fs, S, truth_S, data_psd, noise):
     if np.any(q[2] == 0):
         ax.plot(fs[q[2] == 0], np.full(np.sum(q[2] == 0), lo), 'v', color='C0', ms=4, label=r'Median $S_{\rm GW} = 0$')
     if zt.any():
-        ax.plot(fs[zt], np.full(zt.sum(), lo), 'x', color='teal', ms=5, label=r'True $S_{\rm GW} = 0$')
+        ax.plot(fs[zt], np.full(zt.sum(), lo), 'x', color='teal', ms=5, label=r'True $S_{\rm GW} ' + zero + '$')
     ax.set_ylim(bottom=lo/2)
     ax.set_ylabel(r'PSD [1/Hz]')
     ax.legend(fontsize=9)
@@ -1020,7 +1026,7 @@ def plot_spectrum(path, fs, S, truth_S, data_psd, noise):
     if zt.any():
         ax1.plot(fs[zt], np.ones(zt.sum()), 'x', color='teal', ms=5)
     ax1.set_ylim(-0.05, 1.05)
-    ax1.set_ylabel(r'$P(S_{\rm GW} = 0)$')
+    ax1.set_ylabel(r'$P(S_{\rm GW} ' + zero + ')$')
     ## residual in units of the noise, finite where the truth or the posterior is 0
     r = (q - truth_S)/noise
     ax2.fill_between(fs, r[0], r[4], color='C0', alpha=0.2, lw=0)
@@ -1034,12 +1040,12 @@ def plot_spectrum(path, fs, S, truth_S, data_psd, noise):
     plt.close(fig)
 
 
-def plot_spectrum_x(path, fs, y, y_true, floor):
+def plot_spectrum_x(path, fs, y, y_true, floor, cutoff_frac=0.0):
     '''
 
     Diagnostic of the flows' variable x = log10(S_gw + C): posterior quantiles of x - x_true per bin [dex].
-    Bins where the true S_gw is 0 (x_true = log10 C) are marked, with the slab below log10 C that S_gw = 0
-    is dequantized into shaded there.
+    Bins where the true S_gw is in the slab (x_true <= x_top = log10(C + S_cut); x_true = log10 C for S_gw = 0)
+    are marked, with the slab [x_top - SLAB_DEX, x_top] that those values are dequantized into shaded there.
 
     Arguments
     ------------------------------
@@ -1053,20 +1059,27 @@ def plot_spectrum_x(path, fs, y, y_true, floor):
     	(Nf',) true x.
     floor : float
     	C [1/Hz] (0 for x = log10 S_gw: no slab).
+    cutoff_frac : float
+    	The emulator's S_cut/C; 0 for 'offset'. (Default: 0.0)
 
     Returns
     ------------------------------
     None
 
     '''
-    from .flows.data import SLAB_DEX
-    q = np.percentile(np.asarray(y) - np.asarray(y_true), [2.5, 16, 50, 84, 97.5], axis=0)
+    from .flows.data import SLAB_DEX, slab_top
+    y_true = np.asarray(y_true)
+    q = np.percentile(np.asarray(y) - y_true, [2.5, 16, 50, 84, 97.5], axis=0)
     fig, ax = plt.subplots(figsize=(6.8, 3.2))
     if floor > 0:
-        zt = np.asarray(y_true) <= np.log10(floor)
+        top = slab_top(floor, cutoff_frac)
+        zt = y_true <= top
         if zt.any():
-            ax.fill_between(fs, -SLAB_DEX, 0, where=zt, step='mid', color='teal', alpha=0.15, lw=0,
-                            label=r'$S_{\rm GW} = 0$ slab (true $S_{\rm GW} = 0$)')
+            ## the slab relative to each bin's truth (x_true = log10 C for S_gw = 0, up to x_top below the cutoff)
+            label = (r'slab (true $S_{\rm GW} \leq S_{\rm cut}$)' if cutoff_frac > 0
+                     else r'$S_{\rm GW} = 0$ slab (true $S_{\rm GW} = 0$)')
+            ax.fill_between(fs, top - SLAB_DEX - y_true, top - y_true, where=zt, step='mid', color='teal', alpha=0.15,
+                            lw=0, label=label)
             ax.plot(fs[zt], np.zeros(zt.sum()), 'x', color='teal', ms=5)
     ax.fill_between(fs, q[0], q[4], color='C0', alpha=0.2, lw=0)
     ax.fill_between(fs, q[1], q[3], color='C0', alpha=0.4, lw=0)
@@ -1075,7 +1088,8 @@ def plot_spectrum_x(path, fs, y, y_true, floor):
     ax.set_xscale('log')
     ax.set_xlabel('f [Hz]')
     ax.set_ylabel(r'$x - x_{\rm true}$ [dex]')
-    ax.set_title(r'$x = \log_{10}(S_{\rm GW} + C)$, $C = $' + '{:.3g}'.format(floor) + ' 1/Hz', fontsize=10)
+    ax.set_title(r'$x = \log_{10}(S_{\rm GW} + C)$, $C = $' + '{:.3g}'.format(floor) + ' 1/Hz'
+                 + (r', $S_{\rm cut} = $' + '{:g}'.format(cutoff_frac) + r'$\,C$' if cutoff_frac > 0 else ''), fontsize=10)
     ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(path, dpi=110)

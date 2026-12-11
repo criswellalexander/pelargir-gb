@@ -4,8 +4,9 @@ base distribution, so log P(N, S) is analytic, including the mass of a zero-fore
 transforms and Jacobians in x = log10(S_gw + C) with zeros, the count marginalization on a toy
 problem, the scrambled-Sobol integral for rows with zeros, the density in x for inference, training
 with zero bins, autodiff of the conditional density (against finite differences, and under jit /
-vmap / an outer jit), save/load (v3, and v2 as C = 0), and API parity with the zuko base. Runs under
-any backend; needs flax, distrax and optax.
+vmap / an outer jit), save/load (v4, v3 as 'offset', and v2 as C = 0), and API parity with the zuko
+base. The slab tests run in both zero-handling modes ('offset', and 'offset-cutoff' with values in
+(0, S_cut]) and both slab shapes. Runs under any backend; needs flax, distrax and optax.
 """
 import os
 
@@ -54,14 +55,26 @@ def zero_set(n=600, seed=0, frac=0.3):
     return ts
 
 
-def fitted_emulator(ts, bins_per_band=5, floor=fd.NOISE_FLOOR, **kw):
-    '''An untrained emulator whose transforms (floor C) are fitted to ts.'''
+def fitted_emulator(ts, bins_per_band=5, floor=fd.NOISE_FLOOR, cutoff_frac=fd.CUTOFF_FRAC, slab_shape='uniform', **kw):
+    '''An untrained emulator whose transforms (floor C, cutoff and slab shape) are fitted to ts.'''
     em = ff.BandedFlowEmulator(fd.make_bands(ts.fs, bins_per_band=bins_per_band), ts.fbins, **kw)
     rng = np.random.default_rng(1)
     for f in em.flows:
         c, N, S = fd.band_view(ts, f.band)
-        f.fit_transforms(c, N, S, rng, floor=floor)
+        f.fit_transforms(c, N, S, rng, floor=floor, cutoff_frac=cutoff_frac, slab_shape=slab_shape)
     return em
+
+
+## (cutoff_frac, slab_shape): the 'offset' mode and 'offset-cutoff' with each slab shape
+SLAB_MODES = [(0.0, 'uniform'), (fd.CUTOFF_FRAC, 'uniform'), (fd.CUTOFF_FRAC, 'truncnorm')]
+
+
+def add_below_cutoff(S, cutoff_frac, rng, frac=0.1):
+    '''S with a fraction frac of its values replaced by values in (0, S_cut] (none for cutoff_frac = 0).'''
+    S = np.array(S)
+    if cutoff_frac > 0:
+        S[rng.uniform(size=S.shape) < frac] = cutoff_frac*fd.NOISE_FLOOR*rng.uniform(0.01, 1.0)
+    return S
 
 
 def randomize(model, key, scale=0.05):
@@ -114,21 +127,28 @@ def test_untrained_flow_log_prob_is_analytic(floor):
                         rtol=1e-12, atol=1e-12)
 
 
-def test_untrained_flow_zero_bin_mass_is_the_slab_mass():
+@pytest.mark.parametrize("cutoff_frac,slab_shape", SLAB_MODES)
+def test_untrained_flow_zero_bin_mass_is_the_slab_mass(cutoff_frac, slab_shape):
     '''
-    For a zero bin the density is the base's mass over the slab below log10 C, Phi(y(log10 C)) - Phi(y(log10 C - slab)):
-    the scrambled-Sobol integral converges to that analytic value. The transforms are fitted to a set with zeros
+    For a slab bin (S_gw <= S_cut) the density is the base's mass over the slab below x_top = log10(C + S_cut),
+    Phi(y(x_top)) - Phi(y(x_top - slab)), whatever the slab shape (it only sets how the slab is dequantized): the
+    scrambled-Sobol integral converges to that analytic value. The transforms are fitted to a set with zeros
     (as in training), so the slab lies inside the fitted range.
     '''
     ts = zero_set(2000)
-    em = fitted_emulator(ts)
+    ts.psd[:] = add_below_cutoff(ts.psd, cutoff_frac, np.random.default_rng(5))
+    em = fitted_emulator(ts, cutoff_frac=cutoff_frac, slab_shape=slab_shape)
+    assert em.cutoff_frac == cutoff_frac and em.zero_handling == ('offset-cutoff' if cutoff_frac else 'offset')
     f = em.flows[0]
     t = f.transform
+    assert float(t.truncnorm) == float(slab_shape == 'truncnorm')
     c, N, S = band_arrays(ts, em, np.arange(10))
     Nj, Sj = np.asarray(N[:, 0]), np.array(S[:, f.band.slice])
-    zero = Sj == 0
+    zero = fd.in_slab(Sj, fd.NOISE_FLOOR, cutoff_frac)
     assert zero.any() and (~zero).any()
-    lc, slab = np.log10(fd.NOISE_FLOOR), fd.SLAB_DEX
+    if cutoff_frac > 0:
+        assert np.any(zero & (Sj > 0))
+    lc, slab = fd.slab_top(fd.NOISE_FLOOR, cutoff_frac), fd.SLAB_DEX
     y0 = lambda n: _y(t, np.log10(n), 0)
     exact = np.log(ss.norm.cdf(y0(Nj + 1)) - ss.norm.cdf(y0(Nj)))
     for i in range(Sj.shape[1]):
@@ -138,36 +158,39 @@ def test_untrained_flow_zero_bin_mass_is_the_slab_mass():
         exact = exact + np.where(zero[:, i], np.log(ss.norm.cdf(top) - ss.norm.cdf(bot)), dense)
     errs = {k: np.max(np.abs(np.asarray(f.log_prob(c, Nj, Sj, n_qmc=k)) - exact)) for k in (64, 1024, 8192)}
     assert errs[8192] < 2e-3 and errs[8192] < errs[64]
-    ## rows without zeros keep the exact Gauss-Legendre path
+    ## rows without slab bins keep the exact Gauss-Legendre path
     pos = np.where(zero, 1e-40, Sj)
     assert_allclose(np.asarray(f.log_prob(c, Nj, pos, n_quad=64)), np.asarray(ff._log_prob_band(
         f.model, t, f.context_transform, c, jnp.asarray(Nj), jnp.asarray(pos), 64)), rtol=1e-14)
 
 
-def test_band_transform_round_trip_and_logdet():
+@pytest.mark.parametrize("cutoff_frac,slab_shape", SLAB_MODES)
+def test_band_transform_round_trip_and_logdet(cutoff_frac, slab_shape):
     rng = np.random.default_rng(2)
     N = rng.integers(0, 500, 200)
     S = 10**rng.uniform(-41, -37, (200, 3))
     S[rng.uniform(size=S.shape) < 0.3] = 0.0
-    t = ff.fit_band_transform(N, S, rng, B=4.0)
-    assert float(t.floor) == fd.NOISE_FLOOR and float(t.slab) == fd.SLAB_DEX
+    S = add_below_cutoff(S, cutoff_frac, rng)
+    t = ff.fit_band_transform(N, S, rng, B=4.0, cutoff_frac=cutoff_frac, slab_shape=slab_shape)
+    assert float(t.floor) == fd.NOISE_FLOOR and float(t.slab) == fd.SLAB_DEX and float(t.cutoff_frac) == cutoff_frac
+    sl = fd.in_slab(S, fd.NOISE_FLOOR, cutoff_frac)
     u, v = rng.uniform(size=200), rng.uniform(size=(200, 3))
     y, logdet = ff.band_forward(t, N + u, S, v)
     ## the dequantized spectra fill [-B, B] (a fresh draw can land slightly past); everything stays
     ## inside the spline domain [-B-1, B+1]
     assert float(jnp.max(jnp.abs(y))) < 5.0
-    ## zero bins land in the slab below log10 C, nonzero bins above it
+    ## slab bins land in the slab below x_top = log10(C + S_cut), the rest above it
     x = np.asarray(y[:, 1:])/np.asarray(t.spline_scale[1:])*np.asarray(t.scale[1:]) + np.asarray(t.loc[1:])
-    lc = np.log10(fd.NOISE_FLOOR)
-    assert np.all((x[S == 0] <= lc) & (x[S == 0] >= lc - fd.SLAB_DEX - 1e-12)) and np.all(x[S > 0] > lc)
+    top = fd.slab_top(fd.NOISE_FLOOR, cutoff_frac)
+    assert np.all((x[sl] <= top + 1e-12) & (x[sl] >= top - fd.SLAB_DEX - 1e-12)) and np.all(x[~sl] > top)
     N_back, S_back = ff.band_inverse(t, y)
     assert_array_equal(np.asarray(N_back), N)
-    assert np.all(np.asarray(S_back)[S == 0] == 0)
+    assert np.all(np.asarray(S_back)[sl] == 0)
     ## S far below C loses relative precision to the shift (S + C - C), as expected
-    assert_allclose(np.asarray(S_back)[S > 0], S[S > 0], rtol=1e-9)
-    ## log|det| against jacfwd of (N_deq, S of nonzero bins, v of zero bins) -> y
-    for i in np.flatnonzero((S == 0).any(axis=1) & (S > 0).any(axis=1))[:4]:
-        zero = S[i] == 0
+    assert_allclose(np.asarray(S_back)[~sl], S[~sl], rtol=1e-9)
+    ## log|det| against jacfwd of (N_deq, S of bins above the slab, v of slab bins) -> y
+    for i in np.flatnonzero(sl.any(axis=1) & (~sl).any(axis=1))[:4]:
+        zero = sl[i]
 
         def g(p):
             Si = jnp.where(zero, 0.0, p[1:])
@@ -177,15 +200,44 @@ def test_band_transform_round_trip_and_logdet():
         p0 = jnp.concatenate([jnp.asarray([N[i] + u[i]]), jnp.asarray(np.where(zero, v[i], S[i]))])
         J = jax.jacfwd(g)(p0)
         assert_allclose(float(logdet[i]), float(jnp.linalg.slogdet(J)[1]), rtol=1e-11)
-    ## without zeros, the v-free path is the same transform
-    pos = S[(S > 0).all(axis=1)]
+    ## without slab bins, the v-free path is the same transform
+    pos = S[(~sl).all(axis=1)]
     n35 = np.full(len(pos), 3.5)
     assert_allclose(np.asarray(ff.band_forward(t, n35, pos)[0]), np.asarray(ff.band_forward(t, n35, pos, 0*pos)[0]),
                     rtol=1e-14)
-    ## the pre-Stage-3 transform (C = 0) has no slab: zeros are refused
+    ## the v2 transform (C = 0) has no slab: zeros are refused (and its cutoff is recorded as 0)
     with pytest.raises(ValueError, match="positive"):
         ff.fit_band_transform(N, S, rng, B=4.0, floor=0.0)
+    assert float(ff.fit_band_transform(N, np.where(S > 0, S, 1e-40), rng, B=4.0, floor=0.0).cutoff_frac) == 0.0
+    with pytest.raises(ValueError, match="slab_shape"):
+        ff.fit_band_transform(N, S, rng, B=4.0, slab_shape='box')
+    with pytest.raises(ValueError, match="cutoff_frac"):
+        ff.fit_band_transform(N, S, rng, B=4.0, cutoff_frac=-0.1)
 
+
+@pytest.mark.parametrize("slab_shape", ['uniform', 'truncnorm'])
+def test_slab_positions_cover_the_slab(slab_shape):
+    '''
+    _slab_x maps v = 0 to the slab top x_top and v -> 1 to its bottom; log|dx/dv| matches the derivative and
+    integrates to the slab width; uniform v gives the intended distribution of positions (uniform, or the Gaussian
+    centred mid-slab with sigma = slab/6 truncated at the edges, as scipy's truncnorm).
+    '''
+    t = ff.BandTransform(None, None, None, fd.NOISE_FLOOR, fd.SLAB_DEX, fd.CUTOFF_FRAC, float(slab_shape == 'truncnorm'))
+    top, slab = fd.slab_top(fd.NOISE_FLOOR, fd.CUTOFF_FRAC), fd.SLAB_DEX
+    assert_allclose(top, np.log10(fd.NOISE_FLOOR) + np.log10(1 + fd.CUTOFF_FRAC), rtol=1e-15)
+    x_ends = np.asarray(ff._slab_x(t, jnp.asarray([0.0, 1 - 1e-15]))[0])
+    assert_allclose(x_ends, [top, top - slab], atol=1e-9)
+    ## the Jacobian against autodiff, and its integral over v (Gauss-Legendre) is the slab width
+    v = jnp.linspace(0.01, 0.99, 7)
+    dxdv = jax.vmap(jax.grad(lambda vv: ff._slab_x(t, vv)[0]))(v)
+    assert_allclose(np.asarray(ff._slab_x(t, v)[1]), np.log(np.abs(np.asarray(dxdv))), rtol=1e-12)
+    vq, wq = fd.gauss_legendre_01(256)
+    assert_allclose(np.sum(np.exp(wq)*np.exp(np.asarray(ff._slab_x(t, jnp.asarray(vq))[1]))), slab, rtol=1e-6)
+    ## the distribution of positions
+    x = np.asarray(ff._slab_x(t, jnp.asarray(np.random.default_rng(0).uniform(size=20000)))[0])
+    ref = (ss.uniform(loc=top - slab, scale=slab) if slab_shape == 'uniform'
+           else ss.truncnorm(-3, 3, loc=top - slab/2, scale=slab/6))
+    assert ss.kstest(x, ref.cdf).pvalue > 1e-3
 
 def test_noise_floor_is_the_minimum_of_the_lisa_noise():
     from pelargir.utils import lisa_noise_psd
@@ -198,38 +250,65 @@ def test_noise_floor_is_the_minimum_of_the_lisa_noise():
     assert_allclose(fd.unshift(x)[1:], S[1:], rtol=1e-6)
     ## the slab below log10 C, and anything under it, is S_gw = 0; C = 0 is plain 10**x
     assert np.all(fd.unshift(np.log10(fd.NOISE_FLOOR) - np.array([0.0, 0.1, 3.0])) == 0)
+    ## 'offset-cutoff': the slab top moves up to x_top = log10(C + S_cut); S_gw = S_cut is in the slab, just above
+    ## it is not, and unshift is 0 up to x_top and S_gw above it (so nothing in (0, S_cut] comes back)
+    s_cut = fd.CUTOFF_FRAC*fd.NOISE_FLOOR
+    top = fd.slab_top(fd.NOISE_FLOOR, fd.CUTOFF_FRAC)
+    assert_array_equal(fd.in_slab(np.array([0.0, s_cut, s_cut*(1 + 1e-9)]), fd.NOISE_FLOOR, fd.CUTOFF_FRAC),
+                       [True, True, False])
+    assert_array_equal(fd.in_slab(np.array([0.0, 1e-60]), fd.NOISE_FLOOR, 0.0), [True, False])
+    assert fd.log10_shifted(s_cut*(1 + 1e-6)) > top
+    xs = np.array([np.log10(fd.NOISE_FLOOR), top - 1e-9, top, top + 1e-6])
+    S_back = fd.unshift(xs, fd.NOISE_FLOOR, cutoff_frac=fd.CUTOFF_FRAC)
+    assert np.all(S_back[:3] == 0) and S_back[3] > s_cut
+    assert_allclose(fd.unshift(fd.log10_shifted(3*s_cut), fd.NOISE_FLOOR, cutoff_frac=fd.CUTOFF_FRAC), 3*s_cut, rtol=1e-9)
+    assert_allclose(np.asarray(fd.unshift(jnp.asarray(xs), fd.NOISE_FLOOR, jnp, fd.CUTOFF_FRAC)), S_back, rtol=1e-14)
+    assert fd.slab_top(0.0, 0.0) == -np.inf
+    S_c = fd.censor_slab(np.array([0.0, s_cut/2, s_cut, 2*s_cut, np.nan]), fd.NOISE_FLOOR, fd.CUTOFF_FRAC)
+    assert_array_equal(S_c[:4], [0.0, 0.0, 0.0, 2*s_cut]) and np.isnan(S_c[4])
     assert_allclose(fd.unshift(np.array([-40.0]), 0.0), [1e-40], rtol=1e-15)
 
 
+@pytest.mark.parametrize("cutoff_frac,slab_shape", SLAB_MODES)
 @pytest.mark.parametrize("base", ["flax", "zuko"])
-def test_training_with_zero_bins(base):
-    '''Zero bins are kept and dequantized: training runs, the zero fraction is recorded, and samples include exact zeros.'''
+def test_training_with_zero_bins(base, cutoff_frac, slab_shape):
+    '''
+    Slab bins (zeros, and values in (0, S_cut] for 'offset-cutoff') are kept and dequantized: training runs, the
+    slab and zero fractions are recorded, and samples are exact zeros or above S_cut, never in (0, S_cut].
+    '''
     ts = zero_set(600)
+    ts.psd[:] = add_below_cutoff(ts.psd, cutoff_frac, np.random.default_rng(9))
     psd = ts.psd.copy()
     zero = ts.psd == 0
+    sl = fd.in_slab(ts.psd, fd.NOISE_FLOOR, cutoff_frac)
     bands = fd.make_bands(ts.fs, bins_per_band=5)
+    kw = dict(n_epochs=2, progress=False, cutoff_frac=cutoff_frac, slab_shape=slab_shape)
     if base == "zuko":
         pytest.importorskip("zuko")
         from pelargir.flows import zuko_base as flows
-        em, hist = flows.train_emulator(ts, bands=bands, n_epochs=2, progress=False, flow_kwargs=SMALL_ZUKO)
+        em, hist = flows.train_emulator(ts, bands=bands, flow_kwargs=SMALL_ZUKO, **kw)
     else:
-        em, hist = ff.train_emulator(ts, bands=bands, flow_kwargs=SMALL_FLAX, n_epochs=2, progress=False)
+        em, hist = ff.train_emulator(ts, bands=bands, flow_kwargs=SMALL_FLAX, **kw)
     assert_allclose([h['zero_fraction'] for h in hist], [zero[:, b.slice].mean() for b in bands], rtol=1e-12)
+    assert_allclose([h['slab_fraction'] for h in hist], [sl[:, b.slice].mean() for b in bands], rtol=1e-12)
+    assert all(h['cutoff_frac'] == cutoff_frac for h in hist)
     assert all(np.all(np.isfinite(h['train'] + h['val'])) for h in hist)
-    assert em.floor == fd.NOISE_FLOOR
+    assert em.floor == fd.NOISE_FLOOR and em.cutoff_frac == cutoff_frac
     ## the training set itself is untouched (no rows dropped)
     assert_array_equal(ts.psd[~zero], psd[~zero])
     Ns, Ss = em.sample(ts.context[:2000 if base == 'flax' else 600])
     assert np.all(Ss >= 0) and np.mean(Ss == 0) > 0.05
-    ## densities of rows with zeros are finite (scrambled-Sobol path)
-    rows = np.flatnonzero(zero.any(axis=1))[:5]
+    assert not np.any((Ss > 0) & (Ss <= cutoff_frac*fd.NOISE_FLOOR))
+    ## densities of rows with slab bins are finite (scrambled-Sobol path)
+    rows = np.flatnonzero(sl.any(axis=1))[:5]
     N_rows = np.stack([fd.band_view(ts, b)[1] for b in bands], axis=1)[rows]
     assert np.all(np.isfinite(em.log_prob(ts.context[rows], N_rows, ts.psd[rows])))
 
 
-def test_qmc_convergence_on_rows_with_zeros():
+@pytest.mark.parametrize("slab_shape", ['uniform', 'truncnorm'])
+def test_qmc_convergence_on_rows_with_zeros(slab_shape):
     ts = zero_set(400)
-    em = fitted_emulator(ts)
+    em = fitted_emulator(ts, slab_shape=slab_shape)
     for f in em.flows:
         randomize(f.model, jax.random.key(f.band.index + 3))
     rows = np.arange(12)
@@ -426,8 +505,47 @@ def test_save_load_reproduces_log_prob_and_rejects_other_architectures(trained):
         ff._set_params(other.model, ff._flat_params(em.flows[0].model), 'test')
 
 
+def test_v4_save_load_keeps_the_cutoff_and_slab_shape(tmp_path):
+    '''An 'offset-cutoff' truncated-Gaussian emulator round-trips: transforms and densities (slab rows included).'''
+    ts = zero_set(400)
+    ts.psd[:] = add_below_cutoff(ts.psd, fd.CUTOFF_FRAC, np.random.default_rng(4))
+    em = fitted_emulator(ts, slab_shape='truncnorm')
+    for f in em.flows:
+        randomize(f.model, jax.random.key(f.band.index))
+    em.save(tmp_path)
+    em2 = fd.load_emulator(tmp_path)
+    assert em2.cutoff_frac == fd.CUTOFF_FRAC and em2.zero_handling == 'offset-cutoff'
+    assert all(float(f.transform.truncnorm) == 1.0 for f in em2.flows)
+    c, N, S = (np.asarray(a) for a in band_arrays(ts, em, np.arange(8)))
+    assert fd.in_slab(S, fd.NOISE_FLOOR, fd.CUTOFF_FRAC).any()
+    assert_array_equal(em2.log_prob(c, N, S), em.log_prob(c, N, S))
+
+
+def test_v3_saves_load_as_the_offset_mode(tmp_path):
+    '''A v3 save (no cutoff or slab shape) loads as 'offset' with a uniform slab, same densities.'''
+    import json
+    ts = zero_set(400)
+    em = fitted_emulator(ts, cutoff_frac=0.0)
+    for f in em.flows:
+        randomize(f.model, jax.random.key(f.band.index))
+    em.save(tmp_path)
+    with open(tmp_path/'emulator.json') as fh:
+        meta = json.load(fh)
+    assert meta['format'] == 'pelargir-flax-nnx-v4'
+    meta['format'] = 'pelargir-flax-nnx-v3'
+    for t in meta['transforms']:
+        del t['cutoff_frac'], t['truncnorm']
+    with open(tmp_path/'emulator.json', 'w') as fh:
+        json.dump(meta, fh)
+    old = fd.load_emulator(tmp_path)
+    assert old.cutoff_frac == 0.0 and old.zero_handling == 'offset'
+    c, N, S = (np.asarray(a) for a in band_arrays(ts, em, np.arange(8)))
+    assert (S == 0).any()
+    assert_array_equal(old.log_prob(c, N, S), em.log_prob(c, N, S))
+
+
 def test_v2_saves_load_as_the_c0_transform(tmp_path):
-    '''A pre-Stage-3 save (format v2, transforms without floor and slab) loads as C = 0 and gives the same densities.'''
+    '''A v2 save (transforms without floor and slab) loads as C = 0 and gives the same densities.'''
     import json
     ts = synthetic_set(300)
     em = fitted_emulator(ts, floor=0.0)
@@ -438,7 +556,7 @@ def test_v2_saves_load_as_the_c0_transform(tmp_path):
         meta = json.load(fh)
     meta['format'] = 'pelargir-flax-nnx-v2'
     for t in meta['transforms']:
-        del t['floor'], t['slab']
+        del t['floor'], t['slab'], t['cutoff_frac'], t['truncnorm']
     with open(tmp_path/'emulator.json', 'w') as fh:
         json.dump(meta, fh)
     old = fd.load_emulator(tmp_path)

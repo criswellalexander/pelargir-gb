@@ -2,13 +2,16 @@
 Trains a per-band flow emulator on a saved TrainingSet (one flow per band) with either flow base,
 zuko (flows/zuko_base.py) or flax (flows/flax_base.py), and saves it with its per-band loss curves. Each band keeps
 its best-validation weights (validation holds out whole hyperprior draws); the last epoch's are
-saved beside them (emulator_final.*).
+saved beside them (emulator_final.*). Zero-foreground handling (flows/data.py): 'offset-cutoff' (default)
+puts every S_gw <= cutoff_frac*C in the slab below log10(C + S_cut); 'offset' only S_gw = 0.
 
 Usage (with pelargir installed; or run this file with python)
 -----
     pelargir-train-flows training.npz outdir [-f zuko|flax] [--bins_per_band 5 | --edges f0 f1 ...]
                                   [--n_epochs 500] [--batch_size 4096] [--lr 1e-4] [--device cuda] [--dtype float64]
                                   [--flow_layers 8] [--hidden_size 512] [--mlp_layers 2]
+                                  [--zero_handling offset-cutoff|offset] [--cutoff_frac 0.01]
+                                  [--slab_shape uniform|truncnorm]
 """
 import os
 import json
@@ -47,7 +50,15 @@ def main(args):
     bands = flow_data.make_bands(ts.fs, bins_per_band=args.bins_per_band, edges=args.edges)
     logger.info("%d rows; %d bands of %s bins; flow base %s; %d epochs, batch %d, lr %g", ts.context.shape[0],
                 len(bands), [b.nf for b in bands], args.flow_base, args.n_epochs, args.batch_size, args.lr)
-    train = dict(n_epochs=args.n_epochs, batch_size=args.batch_size, lr=args.lr, val_frac=args.val_frac, seed=args.seed)
+    ## the cutoff only acts in 'offset-cutoff' mode; 'offset' is cutoff_frac = 0
+    cutoff_frac = args.cutoff_frac if args.zero_handling == 'offset-cutoff' else 0.0
+    if args.zero_handling == 'offset-cutoff' and cutoff_frac <= 0:
+        raise ValueError("--zero_handling offset-cutoff needs --cutoff_frac > 0 (got {}); use --zero_handling offset "
+                         "for S_cut = 0".format(cutoff_frac))
+    logger.info("zero handling %s: S_cut = %g C = %.4g 1/Hz, %s slab", args.zero_handling, cutoff_frac,
+                cutoff_frac*flow_data.NOISE_FLOOR, args.slab_shape)
+    train = dict(n_epochs=args.n_epochs, batch_size=args.batch_size, lr=args.lr, val_frac=args.val_frac, seed=args.seed,
+                 cutoff_frac=cutoff_frac, slab_shape=args.slab_shape)
     ## architecture options left unset keep the flow base's defaults
     layers_key = 'transforms' if args.flow_base == 'zuko' else 'flow_num_layers'
     arch = {k: v for k, v in ((layers_key, args.flow_layers), ('hidden_size', args.hidden_size),
@@ -77,8 +88,8 @@ def main(args):
     fig.tight_layout()
     fig.savefig(os.path.join(args.outdir, 'losses.png'), dpi=120)
     for b, h in zip(bands, histories):
-        print("band {}: best val {:.4f} at epoch {} of {}; {:.1%} of its S_gw values are 0".format(
-            b.index, h['best_val'], h['best_epoch'], len(h['val']), h['zero_fraction']))
+        print("band {}: best val {:.4f} at epoch {} of {}; {:.1%} of its S_gw values are in the slab ({:.1%} are 0)".format(
+            b.index, h['best_val'], h['best_epoch'], len(h['val']), h['slab_fraction'], h['zero_fraction']))
     print("saved emulator to", args.outdir)
 
 
@@ -117,6 +128,14 @@ def cli(argv=None):
                         help="Hidden layers per conditioner. Default: the base's (2).")
     parser.add_argument('--device', type=str, default='cuda', help="torch device (zuko only; flax uses JAX's device).")
     parser.add_argument('--dtype', choices=['float64', 'float32'], default='float64', help="flax only. Default float64.")
+    parser.add_argument('--zero_handling', choices=['offset-cutoff', 'offset'], default='offset-cutoff',
+                        help="Slab contents: S_gw <= cutoff_frac*C (offset-cutoff) or S_gw = 0 only (offset). "
+                             "Default offset-cutoff.")
+    parser.add_argument('--cutoff_frac', type=float, default=0.01,
+                        help="S_cut/C in offset-cutoff mode (ignored, recorded as 0, in offset mode). Default 0.01 "
+                             "(flows.data.CUTOFF_FRAC).")
+    parser.add_argument('--slab_shape', choices=['uniform', 'truncnorm'], default='uniform',
+                        help="Slab dequantization: uniform or a Gaussian truncated at the slab edges. Default uniform.")
     add_verbosity_args(parser)
     main(parser.parse_args(argv))
 

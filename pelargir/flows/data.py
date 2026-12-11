@@ -4,11 +4,21 @@ frequency grids and bands, training sets from the JAX forward model, and helpers
 flow bases. With Poisson N_tot and per-bin thresholding, disjoint bins are independent given the
 context, so an emulator's joint density is the product of per-band densities.
 
-The flows model x = log10(S_gw + C) per bin (flows Stage 3), C = NOISE_FLOOR a flat spectrum at the
-LISA noise minimum, so bins with S_gw = 0 (every binary resolved, or none) are representable: S_gw = 0
-maps to log10 C, and is dequantized in training to x uniform on [log10 C - SLAB_DEX, log10 C]. The
-inverse is S_gw = unshift(x) = max(10**x - C, 0), so P(S_gw = 0) is the flow's mass below log10 C.
-Emulators saved before Stage 3 load with C = 0 (x = log10 S_gw, zeros unsupported).
+The flows model x = log10(S_gw + C) per bin, C = NOISE_FLOOR a flat spectrum at the
+LISA noise minimum, so bins with S_gw = 0 (every binary resolved, or none) are representable. There are two
+zero-handling modes, which share a transform set by the cutoff S_cut = cutoff_frac*C:
+
+  'offset'         (cutoff_frac = 0): only S_gw = 0 goes to the slab.
+  'offset-cutoff'  (cutoff_frac > 0, default CUTOFF_FRAC; ng20astromethods' 'threshold' mode): every
+                   S_gw <= S_cut goes to the slab, so the flow needn't resolve the squashed tail just above
+                   log10 C.
+
+Slab values are dequantized in training into [x_top - SLAB_DEX, x_top], x_top = slab_top(C, cutoff_frac)
+= log10(C + S_cut), uniformly or as a truncated Gaussian. The slab sits directly below the lowest
+value S_gw > S_cut can take, so there is no gap. The inverse is S_gw = unshift(x) = 10**x - C above
+x_top and exactly 0 at or below it, so P(S_gw <= S_cut) is the flow's mass below x_top. Emulators
+saved in format v2 load with C = 0 (x = log10 S_gw, zeros unsupported); v3 saves load as
+'offset' with a uniform slab.
 """
 import json
 import logging
@@ -48,8 +58,15 @@ DURATION = 1.262e8  ## SNR_Threshold's default observation time [s]
 ## plateau (1/L^2)[S_oms + 2(1 + cos^2(f/f*)) S_acc/(2 pi f)^4] reached above ~10 mHz (3.645e-41 at the
 ## first cos = 0 trough, ~30 mHz). A literal, as utils imports the array backend (tests pin the value).
 NOISE_FLOOR = 3.645e-41
-## width [dex] of the slab below log10 C that S_gw = 0 is dequantized into: S_gw + C in [C/2, C]
+## width [dex] of the slab below x_top that slab values are dequantized into (S_gw + C in [C/2, C] for 'offset')
 SLAB_DEX = float(np.log10(2.0))
+## default S_cut/C of 'offset-cutoff'. S_n >= C everywhere and S_n ~ C near 10 mHz, so zeroing S_gw <= S_cut
+## shifts ln(S_gw + S_n) by at most ln(1 + CUTOFF_FRAC) ~ 0.01: ~50*CUTOFF_FRAC^2 = 0.005 nats per bin for the
+## natural-log width sigma = 0.1 data likelihood
+CUTOFF_FRAC = 0.01
+## slab shapes: dequantization positions uniform over the slab, or a Gaussian centred mid-slab with
+## sigma = slab/6 truncated at +-3 sigma (the slab edges), whose smooth edges are easier for a flow
+SLAB_SHAPES = ('uniform', 'truncnorm')
 ## scrambled-Sobol points (and their seed) for densities of spectra with zeros (diagnostics only); on a
 ## randomized test flow 256 points left up to ~0.02 nats, 1024 ~2e-3 (tests/test_flax_flows.py)
 QMC_POINTS = 1024
@@ -194,12 +211,61 @@ def log10_shifted(S, floor=NOISE_FLOOR):
     return np.log10(np.asarray(S, dtype=np.float64) + floor)
 
 
-def unshift(x, floor=NOISE_FLOOR, xp=np):
+def slab_top(floor=NOISE_FLOOR, cutoff_frac=0.0, xp=np):
     '''
 
-    S_gw from the flows' variable: 10**x - C above log10 C and exactly 0 at or below it (the
-    dequantization slab and anything under it), so S_gw = 0 maps to x = log10 C and back without
-    rounding. With C = 0 it is 10**x.
+    Top of the dequantization slab, x_top = log10(C + S_cut) = log10(C (1 + cutoff_frac)): the lowest x
+    that a value above the slab, S_gw > S_cut, can take. -inf for C = 0 (no slab).
+
+    Arguments
+    ------------------------------
+    floor : float or array
+    	C [1/Hz]. (Default: NOISE_FLOOR)
+    cutoff_frac : float or array
+    	S_cut/C; 0 is the 'offset' mode. (Default: 0.0)
+    xp : module
+    	numpy, jax.numpy or torch-free equivalent with where/log10/inf. (Default: numpy)
+
+    Returns
+    ------------------------------
+    x_top : float or array
+    	log10(C (1 + cutoff_frac)), or -inf for C = 0.
+
+    '''
+    w = floor*(1 + cutoff_frac)
+    return xp.where(w > 0, xp.log10(xp.where(w > 0, w, 1.0)), -xp.inf)
+
+
+def in_slab(S, floor=NOISE_FLOOR, cutoff_frac=0.0):
+    '''
+
+    Which S_gw values the flows put in the slab: S_gw <= S_cut = cutoff_frac*C, i.e. S_gw = 0 for the
+    'offset' mode (and for C = 0). Inclusive, matching unshift's strict x > x_top.
+
+    Arguments
+    ------------------------------
+    S : array
+    	S_gw [1/Hz], any shape, >= 0 (numpy, JAX or torch).
+    floor : float
+    	C [1/Hz]. (Default: NOISE_FLOOR)
+    cutoff_frac : float
+    	S_cut/C. (Default: 0.0)
+
+    Returns
+    ------------------------------
+    mask : array
+    	Boolean, same shape and array type as S.
+
+    '''
+    return S <= floor*cutoff_frac
+
+
+def unshift(x, floor=NOISE_FLOOR, xp=np, cutoff_frac=0.0):
+    '''
+
+    S_gw from the flows' variable: 10**x - C above the slab top x_top = log10(C + S_cut) and exactly 0
+    at or below it (the dequantization slab and anything under it), so S_gw = 0 maps to x = log10 C and
+    back without rounding. With C = 0 it is 10**x.
 
     Arguments
     ------------------------------
@@ -209,6 +275,8 @@ def unshift(x, floor=NOISE_FLOOR, xp=np):
     	C [1/Hz]. (Default: NOISE_FLOOR)
     xp : module
     	numpy or jax.numpy. (Default: numpy)
+    cutoff_frac : float
+    	S_cut/C; 0 ('offset' mode) puts the slab top at log10 C. (Default: 0.0)
 
     Returns
     ------------------------------
@@ -216,8 +284,33 @@ def unshift(x, floor=NOISE_FLOOR, xp=np):
     	S_gw [1/Hz], same shape.
 
     '''
-    log_c = xp.where(floor > 0, xp.log10(xp.where(floor > 0, floor, 1.0)), -xp.inf)
-    return xp.where(x > log_c, 10**x - floor, 0.0)
+    return xp.where(x > slab_top(floor, cutoff_frac, xp), 10**x - floor, 0.0)
+
+
+def censor_slab(S, floor=NOISE_FLOOR, cutoff_frac=0.0):
+    '''
+
+    S_gw with the slab values (S_gw <= S_cut) set to 0. This is what the zero-handled emulator can produce
+    so simulator spectra can be compared 1:1 vs flow samples.
+
+    Arguments
+    ------------------------------
+    S : numpy.ndarray
+    	S_gw [1/Hz], any shape (NaN kept).
+    floor : float
+    	C [1/Hz]. (Default: NOISE_FLOOR)
+    cutoff_frac : float
+    	S_cut/C. (Default: 0.0)
+
+    Returns
+    ------------------------------
+    S_censored : numpy.ndarray
+    	Copy of S with the slab values at 0.
+
+    '''
+    S = np.array(S, dtype=np.float64)
+    S[in_slab(S, floor, cutoff_frac)] = 0.0
+    return S
 
 
 def _forward_consts(fbins):
@@ -497,7 +590,7 @@ def context_draws(context):
 def quadrature_convergence(emulator, context, N_bands, S, n_quads=(2, 4, 8, 16, 32, 64), tol=1e-3, progress=False):
     '''
     Per band and n_quad, the largest |log P(n_quad) - log P(max n_quad)| over the rows with S_gw > 0 in
-    every bin of the band (the Gauss-Legendre path; rows with zeros use qmc_convergence), NaN for a
+    every bin of the band above the slab (the Gauss-Legendre path; rows with slab values use qmc_convergence), NaN for a
     band without such rows; and the smallest n_quad within tol nats of the reference for every band.
     Works for any emulator with band_log_prob(j, context, N, S, n_quad). progress shows a bar over
     bands x n_quads (each new n_quad compiles on the flax base).
@@ -510,7 +603,7 @@ def quadrature_convergence(emulator, context, N_bands, S, n_quads=(2, 4, 8, 16, 
                        leave=False)
     for j, b in enumerate(emulator.bands):
         sl = b.slice
-        rows = np.all(S[:, sl] > 0, axis=1)
+        rows = ~np.any(in_slab(S[:, sl], emulator.floor, emulator.cutoff_frac), axis=1)
         bar.set_postfix_str(f"band {j}", refresh=False)
         if not rows.any():
             bar.update(len(n_quads) + 1)
@@ -529,8 +622,8 @@ def quadrature_convergence(emulator, context, N_bands, S, n_quads=(2, 4, 8, 16, 
 def qmc_convergence(emulator, context, N_bands, S, n_qmcs=(64, 256, 1024, 4096), tol=1e-2, progress=False):
     '''
 
-    How the density of spectra with zeros (the joint scrambled-Sobol integral over the count and
-    zero-bin dequantizations) converges with the number of points.
+    How the density of spectra with slab values (S_gw <= S_cut; the joint scrambled-Sobol integral over
+    the count and slab-bin dequantizations) converges with the number of points.
 
     Arguments
     ------------------------------
@@ -552,7 +645,7 @@ def qmc_convergence(emulator, context, N_bands, S, n_qmcs=(64, 256, 1024, 4096),
     Returns
     ------------------------------
     err : numpy.ndarray
-    	(n_bands, len(n_qmcs)) largest |log P(K) - log P(K_max)| over the rows with a zero in the band
+    	(n_bands, len(n_qmcs)) largest |log P(K) - log P(K_max)| over the rows with a slab value in the band
     	(NaN for a band without such rows).
     n_ok : int or None
     	The smallest K below the reference within tol for every band, or None.
@@ -566,7 +659,7 @@ def qmc_convergence(emulator, context, N_bands, S, n_qmcs=(64, 256, 1024, 4096),
                        leave=False)
     for j, b in enumerate(emulator.bands):
         sl = b.slice
-        rows = np.any(S[:, sl] == 0, axis=1)
+        rows = np.any(in_slab(S[:, sl], emulator.floor, emulator.cutoff_frac), axis=1)
         if not rows.any():
             bar.update(len(n_qmcs) + 1)
             continue

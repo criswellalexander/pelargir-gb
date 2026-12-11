@@ -2,7 +2,7 @@
 Generates a flows.data.TrainingSet from the JAX forward model: n_draws hyperprior draws (flows.data.HYPERPRIOR,
 including rho_thresh and lambda_tot) x n_real realizations each, with per-bin N_res and S_gw on the
 model grid below fmax (default 10 mHz, where the noise reaches its floor: 495 bins, 99 bands of 5; bins with
-S_gw = 0 are kept, the flows model log10(S_gw + C), flows Stage 3). Runs on the jax backend; batches are sized to the GPU's free memory unless
+S_gw = 0 are kept, the flows model log10(S_gw + C)). Runs on the jax backend; batches are sized to the GPU's free memory unless
 --max_binaries_per_batch is given. Set JAX_COMPILATION_CACHE_DIR to reuse compiled kernels across runs.
 
 Usage (with pelargir installed; or run this file with python)

@@ -7,9 +7,13 @@ The flow is the population model: it gives p(N_res per band, S_gw per bin | Lamb
 lambda_tot), replacing the semi-analytic estimators and their NegBin and t marginals (Eqs. A8, B8).
 S_gw is therefore a latent sampled alongside the eight context parameters, as the flows' own
 variable y = log10(S_gw + C) per bin (flows.data; C = the emulator's floor, NOISE_FLOOR, or 0 for
-emulators saved before Stage 3, where y = log10 S_gw), with S_gw = max(10**y - C, 0): y below log10 C
-(the slab the flows dequantize S_gw = 0 into, and anything under it) is S_gw = 0, so the samplers
-reach zero-foreground bins and P(S_gw = 0) is the posterior mass there. With the hyperprior on the
+v2 emulators, where y = log10 S_gw), with S_gw = 10**y - C above the slab top
+x_top = log10(C + S_cut) and 0 at or below it (flows.data.unshift; S_cut = cutoff_frac*C, 0 for 'offset'
+emulators, so x_top = log10 C): y in the slab the flows dequantize S_gw <= S_cut into, or under it, is
+S_gw = 0, so the samplers reach zero-foreground bins and P(S_gw = 0) = P(S_gw <= S_cut) is the posterior
+mass there. For 'offset-cutoff' S_gw jumps from 0 to S_cut at x_top (as the flow was trained); the data
+term steps by at most ~ln(1 + S_cut/S_n)/sigma^2 * |ln d - ln S_n| there, which the samplers' Metropolis
+steps correct (HMC only loses acceptance on trajectories that cross it). With the hyperprior on the
 context, the flow density of y is a hierarchical prior over (theta, y): the hierarchical
 flow-emulator prior (FlowPosterior.ln_flow_prior). The resolved-GB state (N_res, theta_i) is fixed.
 The log posterior over (theta, y) is
@@ -20,7 +24,7 @@ The log posterior over (theta, y) is
   + ln sum_i pi(theta_i | Lambda) p(res | theta_i)  resolved binaries (Eq. 20), the step in SNR
                                                     smoothed by a logistic of width w
 
-For a C = 0 emulator this is the stage-2 posterior, ln p(N_res, S_gw | theta) + sum ln(S_gw ln 10).
+For a C = 0 (v2) emulator this is the posterior in log10 S_gw, ln p(N_res, S_gw | theta) + sum ln(S_gw ln 10).
 
 The data follow run_pelargir: d is the unperturbed S_gw + S_n and sigma (0.1) is a natural-log
 width. Every function is pure JAX, batched over rows (Eryn walkers) and differentiable (HMC).
@@ -272,7 +276,8 @@ class PosteriorConsts(NamedTuple):
     res_k: object      ## (N_res,) index into fbins[1:] of each resolved binary's bin
     theta_res: object  ## (N_res, 4) resolved binaries' (m_1, m_2, d_L, a)
     bounds: tuple      ## jax_population.prior_bounds
-    floor: float = 0.0  ## C of y = log10(S_gw + C), the emulator's (0 before Stage 3)
+    floor: float = 0.0  ## C of y = log10(S_gw + C), the emulator's (0 for v2 emulators)
+    cutoff_frac: float = 0.0  ## the emulator's S_cut/C (0 for 'offset' emulators)
 
 
 def _ln_flow(models, transforms, ctx_transforms, theta, y, N_bands, slices, n_quad):
@@ -311,8 +316,8 @@ def _ln_flow(models, transforms, ctx_transforms, theta, y, N_bands, slices, n_qu
 
 
 def _ln_data(y, c):
-    '''(M,) log-normal data likelihood of S_gw = max(10**y - C, 0): -sum (ln d - ln(S_gw + S_n))^2 / (2 sigma^2).'''
-    S = fd.unshift(y, c.floor, jnp)
+    '''(M,) log-normal data likelihood of S_gw = unshift(y) (0 at or below x_top): -sum (ln d - ln(S_gw + S_n))^2 / (2 sigma^2).'''
+    S = fd.unshift(y, c.floor, jnp, c.cutoff_frac)
     return -jnp.sum((c.ln_d - jnp.log(S + c.noise))**2, axis=1)/(2*c.sigma**2)
 
 
@@ -340,7 +345,7 @@ def _ln_res(theta, y, c, width):
 
     '''
     ## SNR of each fixed binary against the noise plus this foreground, as jax_likelihood.res_prob
-    S = fd.unshift(y[:, c.res_k], c.floor, jnp)
+    S = fd.unshift(y[:, c.res_k], c.floor, jnp, c.cutoff_frac)
     rho = jnp.sqrt(c.res_T_rx_A2[None, :]/(c.noise[c.res_k][None, :] + S))                    ## (M, N_res)
     lp = jl.gb_log_prior(c.theta_res, theta[:, :6], c.bounds).T                              ## (M, N_res)
     z = rho - theta[:, 6:7]
@@ -412,7 +417,8 @@ class FlowPosterior:
     '''
 
     The toy model's log posterior over theta (the flow's eight context parameters) and y = log10(S_gw + C)
-    (one per modelled bin; C = the emulator's floor), given a flax flow emulator and a ToyData. All methods are jitted and
+    (one per modelled bin; C = the emulator's floor; S_gw = 0 at or below x_top = log10(C + S_cut), S_cut the
+    emulator's cutoff), given a flax flow emulator and a ToyData. All methods are jitted and
     batched over rows; the emulator's parameters are passed to the jitted functions as arguments.
 
     Arguments
@@ -440,8 +446,10 @@ class FlowPosterior:
         if not np.allclose(emulator.fbins, data.fbins, rtol=1e-12, atol=0):
             raise ValueError("the emulator and the data are on different frequency grids")
         self.emulator, self.data = emulator, data
-        ## C of y = log10(S_gw + C), shared by every band (0 for emulators saved before Stage 3)
+        ## C of y = log10(S_gw + C), shared by every band (0 for v2 emulators, y = log10 S_gw)
         self.floor = emulator.floor
+        ## S_cut/C: S_gw = 0 at or below x_top = log10(C + S_cut) (0 for 'offset' emulators: x_top = log10 C)
+        self.cutoff_frac = emulator.cutoff_frac
         self.width, self.n_quad, self.duration = float(width), int(n_quad), float(duration)
         self.models = [f.model for f in emulator.flows]
         self.transforms = [f.transform for f in emulator.flows]
@@ -458,11 +466,13 @@ class FlowPosterior:
                                       ln_d=jnp.asarray(np.log(data.data_psd)), noise=jnp.asarray(data.noise_psd),
                                       sigma=float(data.sigma), res_T_rx_A2=jnp.asarray(duration*rx[k]*A**2),
                                       res_k=jnp.asarray(k - 1), theta_res=jnp.asarray(data.theta_res),
-                                      bounds=tuple(float(b) for b in bounds), floor=self.floor)
+                                      bounds=tuple(float(b) for b in bounds), floor=self.floor,
+                                      cutoff_frac=self.cutoff_frac)
 
     @property
     def truth(self):
-        '''(theta, y) of the simulation truth, each with a leading row axis; zero-foreground bins sit at log10 C.'''
+        '''(theta, y) of the simulation truth, each with a leading row axis; zero-foreground bins sit at log10 C, and
+        true S_gw in (0, S_cut] in (log10 C, x_top], also in the slab (S_gw = 0 to the likelihood).'''
         return (jnp.asarray(self.data.truth_theta)[None],
                 jnp.asarray(fd.log10_shifted(self.data.truth_S, self.floor))[None])
 
@@ -470,8 +480,8 @@ class FlowPosterior:
         '''
 
         The data's foreground estimate in y: log10(max(d - S_n, 0) + C), so bins where the data sit at the
-        noise are at log10 C (S_gw = 0); for C = 0, d - S_n <= 0 falls back to 1e-3 d. The samplers'
-        starting spectrum and the centre of flow_eryn's 'all' box.
+        noise are at log10 C (S_gw = 0; estimates up to S_cut are in the slab too); for C = 0, d - S_n <= 0
+        falls back to 1e-3 d. The samplers' starting spectrum and the centre of flow_eryn's 'all' box.
 
         Arguments
         ------------------------------
@@ -782,10 +792,12 @@ def _regularized_inverse(P, cap):
     return cap[:, None]*((V/np.maximum(w, 1.0)) @ V.T)*cap[None, :]
 
 
-def spectrum_summary(S, truth_S):
+def spectrum_summary(S, truth_S, s_cut=0.0):
     '''
 
-    Summary of an S_gw posterior against the truth, in S_gw (zero-foreground bins included).
+    Summary of an S_gw posterior against the truth, in S_gw (zero-foreground bins included). With a cutoff
+    S_cut ('offset-cutoff' emulators) the posterior S_gw is exactly 0 or above S_cut, so true S_gw <= S_cut
+    counts as a zero-foreground bin and is compared as 0.
 
     Arguments
     ------------------------------
@@ -793,20 +805,23 @@ def spectrum_summary(S, truth_S):
     	(n, Nf') S_gw samples, >= 0.
     truth_S : numpy.ndarray
     	(Nf',) true S_gw, >= 0.
+    s_cut : float
+    	S_cut [1/Hz] = cutoff_frac*C of the emulator; 0 for 'offset'. (Default: 0.0)
 
     Returns
     ------------------------------
     summary : dict
-    	'truth_in_90_fraction': fraction of bins whose central 90% interval holds the truth;
-    	'zero_truth_bins': number of bins with true S_gw = 0; 'p_zero_at_zero_truth': mean posterior
-    	P(S_gw = 0) over those bins (NaN if none); 'p_zero_max_at_nonzero_truth': the largest P(S_gw = 0)
-    	where the truth is not 0.
+    	'truth_in_90_fraction': fraction of bins whose central 90% interval holds the truth (true S_gw <= S_cut
+    	as 0); 'zero_truth_bins': number of bins with true S_gw <= S_cut (= 0 for 'offset');
+    	'p_zero_at_zero_truth': mean posterior P(S_gw = 0) = P(S_gw <= S_cut) over those bins (NaN if none);
+    	'p_zero_max_at_nonzero_truth': the largest P(S_gw = 0) over the other bins.
 
     '''
     S, truth_S = np.asarray(S), np.asarray(truth_S)
     lo, hi = np.percentile(S, [5, 95], axis=0)
     p0 = np.mean(S == 0, axis=0)
-    zt = truth_S == 0
+    zt = truth_S <= s_cut
+    truth_S = np.where(zt, 0.0, truth_S)
     return dict(truth_in_90_fraction=float(np.mean((lo <= truth_S) & (truth_S <= hi))), zero_truth_bins=int(zt.sum()),
                 p_zero_at_zero_truth=float(p0[zt].mean()) if zt.any() else float('nan'),
                 p_zero_max_at_nonzero_truth=float(p0[~zt].max()) if (~zt).any() else float('nan'))

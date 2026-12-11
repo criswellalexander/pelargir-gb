@@ -59,7 +59,7 @@ OUTDIR=${OUTDIR:-$PWD/flow_emulator_run}
 N_DRAWS=${N_DRAWS:-500000}     ## hyperprior draws
 N_REAL=${N_REAL:-10}            ## realizations per draw
 FMIN=${FMIN:-1e-4}
-FMAX=${FMAX:-1e-2}               ## 10 mHz, the noise floor: 495 bins, 99 bands of 5 (flows Stage 3 keeps S_gw = 0 bins)
+FMAX=${FMAX:-1e-2}               ## 10 mHz, the noise floor: 495 bins, 99 bands of 5 (the flows keep S_gw = 0 bins)
 FBIN=${FBIN:-2e-5}
 SEED=${SEED:-1}
 ## drawn binaries (galaxies x chunks x DRAW_CHUNK) per jitted batch; empty fills 80% of the free memory
@@ -76,6 +76,10 @@ LR=${LR:-1e-4}
 FLOW_LAYERS=${FLOW_LAYERS:-}
 HIDDEN_SIZE=${HIDDEN_SIZE:-}
 MLP_LAYERS=${MLP_LAYERS:-}
+## zero-foreground handling; empty keeps train_flow_emulator's defaults (offset-cutoff, S_cut = 0.01 C, uniform slab)
+ZERO_HANDLING=${ZERO_HANDLING:-}
+CUTOFF_FRAC=${CUTOFF_FRAC:-}
+SLAB_SHAPE=${SLAB_SHAPE:-}
 N_SIM=${N_SIM:-200}            ## simulator realizations per validation point
 N_FLOW=${N_FLOW:-2000}         ## flow samples per validation point
 SMOKE=${SMOKE:-0}
@@ -101,7 +105,7 @@ stamp() { echo "[$(date '+%F %T')] $*"; }
 {
     echo "job ${SLURM_JOB_ID:-local} on $(hostname), $(date)"
     for v in OUTDIR N_DRAWS N_REAL FMIN FMAX FBIN SEED MAX_BINARIES N_GPUS BINS_PER_BAND FLOW_BASE FLOW_DTYPE N_EPOCHS BATCH_SIZE LR \
-             FLOW_LAYERS HIDDEN_SIZE MLP_LAYERS \
+             FLOW_LAYERS HIDDEN_SIZE MLP_LAYERS ZERO_HANDLING CUTOFF_FRAC SLAB_SHAPE \
              N_SIM N_FLOW SMOKE XLA_PYTHON_CLIENT_ALLOCATOR JAX_COMPILATION_CACHE_DIR; do echo "$v=${!v}"; done
 } > "$PROV/config.txt"
 git -C "$PELARGIR_DIR" rev-parse HEAD > "$PROV/git_commit.txt"
@@ -137,6 +141,8 @@ else
         --bins_per_band "$BINS_PER_BAND" --n_epochs "$N_EPOCHS" --batch_size "$BATCH_SIZE" --lr "$LR" \
         ${FLOW_LAYERS:+--flow_layers "$FLOW_LAYERS"} ${HIDDEN_SIZE:+--hidden_size "$HIDDEN_SIZE"} \
         ${MLP_LAYERS:+--mlp_layers "$MLP_LAYERS"} \
+        ${ZERO_HANDLING:+--zero_handling "$ZERO_HANDLING"} ${CUTOFF_FRAC:+--cutoff_frac "$CUTOFF_FRAC"} \
+        ${SLAB_SHAPE:+--slab_shape "$SLAB_SHAPE"} \
         --seed "$SEED" --device cuda 2>&1 | tee -a "$OUTDIR/logs/train.log"
 fi
 

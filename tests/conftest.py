@@ -1,7 +1,8 @@
 """
 Shared fixtures: a small toy dataset and FlowPosteriors on a small randomized flax flow (used by the
-flow inference and sampler tests): post with the production Stage-3 transform (y = log10(S_gw + C),
-C = NOISE_FLOOR), post_v2 with the pre-Stage-3 one (C = 0, y = log10 S_gw).
+flow inference and sampler tests): post with the 'offset' transform (y = log10(S_gw + C),
+C = NOISE_FLOOR), post_cut with the 'offset-cutoff' one (S_gw <= S_cut = CUTOFF_FRAC*C in the slab below
+log10(C + S_cut)), post_v2 with the v2 one (C = 0, y = log10 S_gw).
 """
 import os
 
@@ -25,8 +26,9 @@ def toy():
     return fi.simulate_toy_data(fi.FIDUCIAL, 7.0, LAMBDA, FBINS, seed=3)
 
 
-def _small_post(toy, floor):
-    '''A FlowPosterior on a small flax flow with transforms (floor C) fitted around the toy spectrum and random weights.'''
+def _small_post(toy, floor, cutoff_frac=0.0):
+    '''A FlowPosterior on a small flax flow with transforms (floor C, cutoff) fitted around the toy spectrum and random
+    weights.'''
     from pelargir import backend
     jax = backend.import_jax()
     from flax import nnx
@@ -40,7 +42,7 @@ def _small_post(toy, floor):
     ts = fd.TrainingSet(ctx, nres.astype(np.int32), psd, np.full(n, LAMBDA), FBINS, {})
     em = ff.BandedFlowEmulator(fd.make_bands(ts.fs, bins_per_band=5), FBINS, flow_num_layers=4, hidden_size=16)
     for j, f in enumerate(em.flows):
-        f.fit_transforms(*fd.band_view(ts, f.band), rng, floor=floor)
+        f.fit_transforms(*fd.band_view(ts, f.band), rng, floor=floor, cutoff_frac=cutoff_frac)
         ## small random weights, so the flow is not its base distribution
         state = nnx.state(f.model, nnx.Param)
         leaves, treedef = jax.tree_util.tree_flatten(state)
@@ -58,8 +60,15 @@ def post(toy):
 
 
 @pytest.fixture(scope="session")
+def post_cut(toy):
+    '''The small posterior with the 'offset-cutoff' transform, S_cut = CUTOFF_FRAC*C.'''
+    from pelargir.flows import data as fd
+    return _small_post(toy, fd.NOISE_FLOOR, fd.CUTOFF_FRAC)
+
+
+@pytest.fixture(scope="session")
 def post_v2(toy):
-    '''The small posterior with the pre-Stage-3 transform, C = 0 (y = log10 S_gw).'''
+    '''The small posterior with the v2 transform, C = 0 (y = log10 S_gw).'''
     return _small_post(toy, 0.0)
 
 

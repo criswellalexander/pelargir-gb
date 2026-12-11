@@ -1,5 +1,5 @@
 """
-Tests for the Stage-1 naive-SNR pre-filter (SNR_Threshold.naive_snr_max /
+Tests for the naive-SNR pre-filter (SNR_Threshold.naive_snr_max /
 naive_snr_survives / prefilter_and_partial_foreground, and its wiring into
 PopModel via use_naive_prefilter).
 

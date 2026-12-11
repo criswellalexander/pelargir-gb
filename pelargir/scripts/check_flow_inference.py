@@ -119,6 +119,7 @@ def main(args):
         em = fd.load_emulator(args.emulator)
     data = fi.ToyData.load(args.data)
     post = fi.FlowPosterior(em, data, width=args.width, n_quad=args.n_quad)
+    logger.info("zero handling %s: C = %.4g, S_cut = %g C", em.zero_handling, post.floor, post.cutoff_frac)
     th0, y0 = post.truth
     report = dict(emulator=os.path.abspath(args.emulator), data=os.path.abspath(args.data), width=args.width,
                   n_quad=args.n_quad, n_res=int(data.theta_res.shape[0]), N_bands=data.N_bands(em.bands).tolist())

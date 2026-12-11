@@ -1,5 +1,5 @@
 """
-HMC-within-Gibbs on the flow toy-model posterior (stage 2d): an Eryn move that runs numpyro NUTS or
+HMC-within-Gibbs on the flow toy-model posterior: an Eryn move that runs numpyro NUTS or
 HMC on the 'spectrum' branch (y = log10(S_gw + C)) at fixed population parameters, alongside flow_eryn's
 moves on 'pop' (flow_eryn.run_eryn with hmc=...).
 
@@ -44,7 +44,7 @@ logger = logging.getLogger('pelargir')
 
 KERNELS = ('nuts', 'hmc')
 ADAPTS = ('laplace', 'numpyro')
-## stage 2d's default move weights (Alexander, 2026-10-27); the S_gw Gaussian is left out
+## the default move weights (Alexander, 2026-10-27); the S_gw Gaussian is left out
 GIBBS_WEIGHTS = dict(joint=0.1, pop=0.4, spectrum=0.0, prior=0.1, hmc=0.4)
 ## first guess of the step size in mass-whitened coordinates (a near-Gaussian target in 45 dimensions
 ## takes ~45^-1/4 = 0.4), refined per chain by numpyro's step-size search at the first call

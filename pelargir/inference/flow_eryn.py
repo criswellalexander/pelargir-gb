@@ -370,7 +370,7 @@ class ErynResult:
     @classmethod
     def load(cls, path):
         d = np.load(path)
-        ## files from before Stage 3 have no S: their y is log10 S_gw (C = 0)
+        ## files saved without S (C = 0 results): their y is log10 S_gw
         S = d['S'] if 'S' in d.files else 10**d['y']
         return cls(d['theta'], d['y'], d['log_like'], d['log_prior'], d['betas'], json.loads(str(d['meta'])), S)
 
@@ -491,7 +491,7 @@ def run_eryn(post, nsteps, ntemps=8, nwalkers=16, tempering='flow_prior', init='
     sampler = EnsembleSampler(nwalkers, {'pop': 8, 'spectrum': post.data.fs.size}, model.log_like, model.priors,
                               branch_names=list(BRANCHES), nleaves_max={b: 1 for b in BRANCHES},
                               tempering_kwargs=dict(ntemps=ntemps, Tmax=Tmax, adaptive=adaptive),
-                              moves=moves, vectorize=True, backend=ShiftedSpectrumBackend(post.floor))
+                              moves=moves, vectorize=True, backend=ShiftedSpectrumBackend(post.floor, post.cutoff_frac))
     logger.info("moves %s; initialized in %s", ", ".join(f"{k} {v:g}" for k, v in weights.items() if v),
                format_seconds(t_init))
     t0 = time.time()
@@ -530,6 +530,7 @@ def run_eryn(post, nsteps, ntemps=8, nwalkers=16, tempering='flow_prior', init='
     meta = dict(settings=dict(nsteps=nsteps, ntemps=ntemps, nwalkers=nwalkers, tempering=tempering, init=init,
                               Tmax=float(Tmax), adaptive=adaptive, move_weights=weights, seed=seed, thin=thin,
                               burn=burn, y_box=y_box, n_quad=post.n_quad, width=post.width, floor=post.floor,
+                              cutoff_frac=post.cutoff_frac,
                               hmc=None if hmc_move is None else hmc_move.settings),
                 start=dict(theta=start[0].tolist(), y=start[1].tolist()),
                 move_acceptance_T1=acc, move_acceptance=[{k: np.asarray(v['acceptance_fraction']).mean(axis=1).tolist()}

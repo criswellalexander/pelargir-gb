@@ -1,7 +1,7 @@
 """
 Simulates the flow toy-model dataset (flow_inference.ToyData): one galaxy from the JAX forward model at
 the truth, its unperturbed total PSD as the data (as run_pelargir), and its resolved binaries as the
-fixed resolved-GB state. The defaults are the stage-2 truth: Table 1's Lambda, rho_thresh = 7,
+fixed resolved-GB state. The default truth is Table 1's Lambda, rho_thresh = 7,
 lambda_tot = 1e7, a natural-log data width of 0.1, on the flow's default grid.
 
 Usage

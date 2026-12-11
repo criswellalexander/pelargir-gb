@@ -80,4 +80,25 @@ def test_short_nuts_run_is_reproducible_and_round_trips(post, tmp_path):
     ## S_gw is the model's deterministic site, max(10**y - C, 0) of each draw
     assert_allclose(res.S, fd.unshift(res.y, post.floor), rtol=1e-12)
     assert_array_equal(loaded.S, res.S)
+    assert res.meta['settings']['floor'] == post.floor and res.meta['settings']['cutoff_frac'] == 0.0
+
+
+def test_offset_cutoff_s_site_is_zero_up_to_the_slab_top(post_cut):
+    '''
+    For an 'offset-cutoff' posterior the deterministic 'S' is unshift with the cutoff: 0 up to x_top = log10(C + S_cut)
+    (also between log10 C and x_top), above S_cut beyond it; and a short NUTS run records exactly that.
+    '''
+    model = fh.make_model(post_cut)
+    th, y = near_truth_points(post_cut, 1)
+    lc, top = np.log10(post_cut.floor), fd.slab_top(post_cut.floor, post_cut.cutoff_frac)
+    y = y[0].copy()
+    y[-3:] = [lc - 0.2, 0.5*(lc + top), top + 1e-6]
+    lj, tr = log_density(model, (fh.model_args(post_cut),), {}, fh._as_sites(th[0], y))
+    S = np.asarray(tr['S']['value'])
+    assert np.all(S[-3:-1] == 0) and S[-1] > post_cut.cutoff_frac*post_cut.floor
+    assert_allclose(S, fd.unshift(y, post_cut.floor, cutoff_frac=post_cut.cutoff_frac), rtol=1e-14)
+    assert_allclose(float(lj), float(post_cut.ln_post(th[:1], y[None])[0]), rtol=1e-12)
+    res = fh.run_nuts(post_cut, num_warmup=8, num_samples=5, num_chains=2, init="truth", seed=1, progress=False)
+    assert np.all(np.isfinite(res.theta)) and res.meta['settings']['cutoff_frac'] == fd.CUTOFF_FRAC
+    assert_allclose(res.S, fd.unshift(res.y, post_cut.floor, cutoff_frac=post_cut.cutoff_frac), rtol=1e-12)
 

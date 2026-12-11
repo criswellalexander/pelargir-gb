@@ -435,30 +435,41 @@ def test_forward_galaxies_checks_the_prefilter():
 # Transforms
 # =============================================================================
 
-def test_band_transform_round_trip_and_jacobian():
+@pytest.mark.parametrize("cutoff_frac,slab_shape", [(0.0, 'uniform'), (flows.CUTOFF_FRAC, 'uniform'),
+                                                     (flows.CUTOFF_FRAC, 'truncnorm')])
+def test_band_transform_round_trip_and_jacobian(cutoff_frac, slab_shape):
     rng = np.random.default_rng(2)
     N = rng.integers(0, 500, 200)
     S = 10**rng.uniform(-41, -37, (200, 3))
     S[rng.uniform(size=S.shape) < 0.3] = 0.0
-    t = flows.BandTransform(3).fit(N, S, rng)
+    ## 'offset-cutoff': some values in (0, S_cut], which go to the slab
+    if cutoff_frac > 0:
+        S[rng.uniform(size=S.shape) < 0.1] = 0.5*cutoff_frac*flows.NOISE_FLOOR
+    sl = flows.in_slab(S, flows.NOISE_FLOOR, cutoff_frac)
+    t = flows.BandTransform(3).fit(N, S, rng, cutoff_frac=cutoff_frac, slab_shape=slab_shape)
     assert float(t.floor) == flows.NOISE_FLOOR and float(t.slab) == flows.SLAB_DEX
+    assert float(t.cutoff_frac) == cutoff_frac and float(t.truncnorm) == float(slab_shape == 'truncnorm')
     u, v = rng.uniform(size=200), rng.uniform(size=(200, 3))
     z, logdet = t(torch.as_tensor(N + u), torch.as_tensor(S), torch.as_tensor(v))
     N_back, S_back = t.inverse(z)
     assert_array_equal(N_back.numpy(), N)
-    ## zeros come back exactly; S far below C loses relative precision to the shift
-    assert np.all(S_back.numpy()[S == 0] == 0)
-    assert_allclose(S_back.numpy()[S > 0], S[S > 0], rtol=1e-9)
-    ## log|det| against the Jacobian of (N_deq, S of nonzero bins, v of zero bins) -> z
-    for i in np.flatnonzero((S == 0).any(axis=1) & (S > 0).any(axis=1))[:4]:
-        zero = torch.as_tensor(S[i] == 0)
+    ## slab bins come back as exact zeros, within [x_top - slab, x_top]; S far below C loses relative precision to
+    ## the shift
+    x = z.numpy()[:, 1:]*t.scale.numpy()[1:] + t.loc.numpy()[1:]
+    top = flows.slab_top(flows.NOISE_FLOOR, cutoff_frac)
+    assert np.all((x[sl] <= top + 1e-12) & (x[sl] >= top - flows.SLAB_DEX - 1e-12)) and np.all(x[~sl] > top)
+    assert np.all(S_back.numpy()[sl] == 0)
+    assert_allclose(S_back.numpy()[~sl], S[~sl], rtol=1e-9)
+    ## log|det| against the Jacobian of (N_deq, S of bins above the slab, v of slab bins) -> z
+    for i in np.flatnonzero(sl.any(axis=1) & (~sl).any(axis=1))[:4]:
+        zero = torch.as_tensor(sl[i])
 
         def g(p):
             Si = torch.where(zero, torch.zeros_like(p[1:]), p[1:])
             vi = torch.where(zero, p[1:], torch.full_like(p[1:], 0.5))
             return t(p[:1], Si[None], vi[None])[0][0]
 
-        p0 = torch.cat([torch.as_tensor([N[i] + u[i]]), torch.as_tensor(np.where(S[i] == 0, v[i], S[i]))]).to(torch.float64)
+        p0 = torch.cat([torch.as_tensor([N[i] + u[i]]), torch.as_tensor(np.where(sl[i], v[i], S[i]))]).to(torch.float64)
         J = torch.autograd.functional.jacobian(g, p0)
         ## (the slab map runs downward in v, so the determinant can be negative: compare log|det|)
         assert_allclose(logdet[i].item(), torch.slogdet(J)[1].item(), rtol=1e-11)
@@ -466,12 +477,41 @@ def test_band_transform_round_trip_and_jacobian():
     import importlib.util
     if importlib.util.find_spec("flax") is not None and importlib.util.find_spec("distrax") is not None:
         from pelargir.flows import flax_base as ff
-        tf = ff.fit_band_transform(N, S, np.random.default_rng(7), 4.0)
-        tz = flows.BandTransform(3).fit(N, S, np.random.default_rng(7))
+        tf = ff.fit_band_transform(N, S, np.random.default_rng(7), 4.0, cutoff_frac=cutoff_frac, slab_shape=slab_shape)
+        tz = flows.BandTransform(3).fit(N, S, np.random.default_rng(7), cutoff_frac=cutoff_frac, slab_shape=slab_shape)
         assert_allclose(tz.loc.numpy(), np.asarray(tf.loc), rtol=1e-14)
-    ## the pre-Stage-3 transform (C = 0) has no slab: zeros are refused
+        ## and the same slab map and Jacobian
+        vt = torch.as_tensor(v[:5])
+        for a, b in zip(tz.slab_x(vt), ff._slab_x(tf, jnp.asarray(v[:5]))):
+            assert_allclose(a.numpy(), np.asarray(b), rtol=1e-13)
+    ## the v2 transform (C = 0) has no slab: zeros are refused
     with pytest.raises(ValueError, match="positive"):
         flows.BandTransform(3).fit(N, S, rng, floor=0.0)
+
+
+def test_v3_saves_load_as_the_offset_mode(tmp_path, small_set):
+    '''A v3 save (no cutoff or slab-shape buffers) loads as 'offset' with a uniform slab.'''
+    import json
+    ts = small_set[0]
+    em, _ = flows.train_emulator(ts, bands=flows.make_bands(ts.fs, bins_per_band=10), n_epochs=1, progress=False,
+                                 flow_kwargs=SMALL_ZUKO, cutoff_frac=0.0)
+    em.save(tmp_path)
+    with open(tmp_path/'emulator.json') as fh:
+        meta = json.load(fh)
+    assert meta['format'] == 'pelargir-zuko-v4'
+    meta['format'] = 'pelargir-zuko-v3'
+    with open(tmp_path/'emulator.json', 'w') as fh:
+        json.dump(meta, fh)
+    state = torch.load(tmp_path/'emulator.pt')
+    for k in [k for k in state if k.endswith(('transform.cutoff_frac', 'transform.truncnorm'))]:
+        del state[k]
+    torch.save(state, tmp_path/'emulator.pt')
+    old = flows.BandedFlowEmulator.load(tmp_path)
+    assert old.cutoff_frac == 0.0 and old.zero_handling == 'offset'
+    N = np.stack([flows.band_view(ts, b)[1] for b in em.bands], axis=1)
+    S = ts.psd[:5].copy()
+    S[:, 3] = 0.0
+    assert_array_equal(old.log_prob(ts.context[:5], N[:5], S), em.log_prob(ts.context[:5], N[:5], S))
 
 
 # =============================================================================
@@ -599,7 +639,7 @@ def test_saved_best_and_final_weights(tmp_path, small_set, monkeypatch):
         f.flow.load_state_dict(f.final_state)
     assert_array_equal(em.log_prob(ts.context[:5], N, ts.psd[:5]), lp_final)
     assert np.all(lp_final != lp_best)
-    ## a pre-Stage-3 save (v2, no floor/slab buffers) loads as the C = 0 transform
+    ## a v2 save (no floor/slab buffers) loads as the C = 0 transform
     import json
     meta = json.load(open(tmp_path/'emulator.json'))
     meta['format'] = 'pelargir-zuko-v2'

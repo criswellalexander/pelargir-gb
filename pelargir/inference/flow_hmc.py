@@ -108,17 +108,18 @@ def make_model(post):
     ------------------------------
     model : callable
     	numpyro model with sites CONTEXT_NAMES and 'y' (= log10(S_gw + C)), the factor 'like', and the
-    	deterministic 'S' = max(10**y - C, 0), so the chain of S_gw is recorded.
+    	deterministic 'S' = unshift(y) (10**y - C above the slab top x_top = log10(C + S_cut), else 0), so the
+    	chain of S_gw is recorded.
 
     '''
     priors = prior_distributions()
     nf = post.data.fs.size
-    slices, n_quad, width, floor = post.slices, post.n_quad, post.width, post.floor
+    slices, n_quad, width, floor, cutoff_frac = post.slices, post.n_quad, post.width, post.floor, post.cutoff_frac
 
     def model(args):
         theta = jnp.stack([numpyro.sample(name, priors[name]) for name in fd.CONTEXT_NAMES])
         y = numpyro.sample('y', dist.ImproperUniform(dist.constraints.real, (), (nf,)))
-        numpyro.deterministic('S', fd.unshift(y, floor, jnp))
+        numpyro.deterministic('S', fd.unshift(y, floor, jnp, cutoff_frac))
         numpyro.factor('like', fi._ln_like(*args, theta[None], y[None], slices, n_quad, width)[0])
     return model
 
@@ -304,7 +305,7 @@ class HMCResult:
     def load(cls, path):
         d = np.load(path)
         extra = {k[len('extra/'):]: d[k] for k in d.files if k.startswith('extra/')}
-        ## files from before Stage 3 have no S: their y is log10 S_gw (C = 0)
+        ## files saved without S (C = 0 results): their y is log10 S_gw
         S = d['S'] if 'S' in d.files else 10**d['y']
         return cls(d['theta'], d['y'], extra, json.loads(str(d['meta'])), S)
 
@@ -377,7 +378,7 @@ def run_nuts(post, num_warmup=500, num_samples=500, num_chains=4, init='map', se
     meta = dict(settings=dict(num_warmup=num_warmup, num_samples=num_samples, num_chains=num_chains, init=init,
                               seed=seed, dense_mass=dense_mass, target_accept_prob=target_accept_prob,
                               max_tree_depth=max_tree_depth, chain_method=chain_method, n_quad=post.n_quad,
-                              width=post.width, **init_kwargs),
+                              width=post.width, floor=post.floor, cutoff_frac=post.cutoff_frac, **init_kwargs),
                 init=info, summary=_json_summary({k: np.asarray(v) for k, v in samples.items()}),
                 seconds=dict(init=t_init, run=t_run), n_divergent=int(extra['diverging'].sum()),
                 gradients_sampling=n_grad, context_names=fd.CONTEXT_NAMES)

@@ -1,8 +1,8 @@
 """
 Tests for the flow toy-model inference layer (flow_inference.py): the toy dataset, the JAX hyperprior,
-each log-posterior term against an independent reference (in y = log10(S_gw + C), with the pre-Stage-3
-C = 0 posterior as the stage-2 formula), zero-foreground bins below log10 C, gradients against finite
-differences, and batching. Uses a small toy dataset and a small randomized flax flow (not a trained
+each log-posterior term against an independent reference (in y = log10(S_gw + C), with the v2
+C = 0 posterior as the formula in log10 S_gw), zero-foreground bins in and below the slab (top log10 C for
+'offset', log10(C + S_cut) for 'offset-cutoff'), gradients against finite differences, and batching. Uses a small toy dataset and a small randomized flax flow (not a trained
 production flow).
 """
 import os
@@ -71,11 +71,13 @@ def test_log_hyperprior_matches_scipy():
     assert_allclose(lp[:-4], ref[:-4], rtol=1e-12)
 
 
-def test_terms_match_independent_references(post, toy):
-    assert post.floor == fd.NOISE_FLOOR
+@pytest.mark.parametrize("which", ["post", "post_cut"])
+def test_terms_match_independent_references(which, toy, request):
+    post = request.getfixturevalue(which)
+    assert post.floor == fd.NOISE_FLOOR and post.cutoff_frac == (fd.CUTOFF_FRAC if which == 'post_cut' else 0.0)
     th, y = near_truth(post, 6)
     t = {k: np.asarray(v) for k, v in post.terms(th, y).items()}
-    S = fd.unshift(y, post.floor)
+    S = fd.unshift(y, post.floor, cutoff_frac=post.cutoff_frac)
     em = post.emulator
     ## flow density of the observed counts and S_gw, plus the Jacobian of y = log10(S_gw + C)
     flow = em.log_prob(th, toy.N_bands(em.bands), S) + np.sum(np.log((S + post.floor)*np.log(10)), axis=1)
@@ -99,8 +101,8 @@ def test_terms_match_independent_references(post, toy):
     assert np.all(np.asarray(post.terms(th, y, width=0.1)['res']) <= step + 1e-12)
 
 
-def test_v2_posterior_is_the_stage2_formula(post_v2, toy):
-    '''With C = 0 the latent is log10 S_gw, and the flow term is the stage-2 density of S_gw times its Jacobian.'''
+def test_v2_posterior_is_the_log10_S_formula(post_v2, toy):
+    '''With C = 0 the latent is log10 S_gw, and the flow term is the density of S_gw times its Jacobian.'''
     assert post_v2.floor == 0.0
     th, y = near_truth(post_v2, 6)
     t = {k: np.asarray(v) for k, v in post_v2.terms(th, y).items()}
@@ -114,10 +116,13 @@ def test_v2_posterior_is_the_stage2_formula(post_v2, toy):
     assert_allclose(post_v2.data_spectrum(), np.log10(toy.data_psd - toy.noise_psd), rtol=1e-12)
 
 
-def test_bins_below_log10_C_are_zero_foreground(post, toy):
-    '''y below log10 C is S_gw = 0: the data and resolved terms stop depending on it, and ln_post stays smooth there.'''
+@pytest.mark.parametrize("which", ["post", "post_cut"])
+def test_bins_below_log10_C_are_zero_foreground(which, toy, request):
+    '''y at or below the slab top x_top is S_gw = 0: the data and resolved terms stop depending on it, and ln_post
+    stays smooth there.'''
+    post = request.getfixturevalue(which)
     th, y = near_truth(post, 1)
-    lc = np.log10(post.floor)
+    lc = fd.slab_top(post.floor, post.cutoff_frac)
     ## the highest-frequency bins, where the toy's resolved binaries are rare, pushed into and under the slab
     ys = np.repeat(y, 3, axis=0)
     ys[0, -3:] = lc - 0.1
@@ -125,7 +130,7 @@ def test_bins_below_log10_C_are_zero_foreground(post, toy):
     ys[2, -3:] = lc - 2.0
     th3 = np.repeat(th, 3, axis=0)
     t = {k: np.asarray(v) for k, v in post.terms(th3, ys).items()}
-    S0 = fd.unshift(ys, post.floor)
+    S0 = fd.unshift(ys, post.floor, cutoff_frac=post.cutoff_frac)
     assert np.all(S0[:, -3:] == 0)
     for k in ('data', 'res'):
         assert_allclose(t[k], t[k][0], rtol=1e-13)
@@ -164,8 +169,12 @@ def test_outside_the_prior_the_posterior_is_minus_infinity(post):
 # Gradients and batching
 # =============================================================================
 
-def test_gradient_matches_central_differences(post):
+@pytest.mark.parametrize("which", ["post", "post_cut"])
+def test_gradient_matches_central_differences(which, request):
+    post = request.getfixturevalue(which)
     th, y = near_truth(post, 1)
+    ## away from the slab top, where S_gw jumps for 'offset-cutoff'
+    assert np.all(y > fd.slab_top(post.floor, post.cutoff_frac) + 1e-3)
     _, (g_th, g_y) = post.value_and_grad(th[0], y[0])
     x0 = np.concatenate([th[0], y[0]])
     h = np.concatenate([1e-6*np.maximum(np.abs(th[0]), 1e-2), np.full(y.shape[1], 1e-6)])
@@ -201,5 +210,58 @@ def test_spectrum_plots_handle_zero_foreground_bins(post, toy, tmp_path):
     plotting.plot_spectrum(tmp_path/'spectrum.png', toy.fs, S, truth_S, toy.data_psd, toy.noise_psd)
     plotting.plot_spectrum_x(tmp_path/'spectrum_x.png', toy.fs, y, fd.log10_shifted(truth_S, post.floor), post.floor)
     assert (tmp_path/'spectrum.png').stat().st_size > 0 and (tmp_path/'spectrum_x.png').stat().st_size > 0
+    ## the 'offset-cutoff' labels and slab
+    s_cut = fd.CUTOFF_FRAC*post.floor
+    plotting.plot_spectrum(tmp_path/'spectrum_cut.png', toy.fs, S, np.where(np.arange(toy.fs.size) == 7, 0.5*s_cut,
+                                                                            truth_S), toy.data_psd, toy.noise_psd, s_cut)
+    plotting.plot_spectrum_x(tmp_path/'spectrum_x_cut.png', toy.fs, y, fd.log10_shifted(truth_S, post.floor), post.floor,
+                             fd.CUTOFF_FRAC)
+    assert (tmp_path/'spectrum_cut.png').stat().st_size > 0 and (tmp_path/'spectrum_x_cut.png').stat().st_size > 0
     s = fi.spectrum_summary(S, truth_S)
     assert s['zero_truth_bins'] == 2 and 0.4 < s['p_zero_at_zero_truth'] <= 0.6
+
+
+def test_offset_cutoff_slab_top_is_the_zero_threshold(post, post_cut, toy):
+    '''
+    For 'offset-cutoff' S_gw = 0 up to x_top = log10(C + S_cut), not log10 C: y in (log10 C, x_top] gives the same data
+    and resolved terms as y deep in the slab, y just above x_top gives S_gw just above S_cut (the jump the flow was
+    trained with), and ln_post is finite on both sides. The 'offset' posterior reads the same y as S_gw > 0.
+    '''
+    assert post_cut.emulator.zero_handling == 'offset-cutoff' and post_cut.consts.cutoff_frac == fd.CUTOFF_FRAC
+    th, y = near_truth(post_cut, 1)
+    lc, top = np.log10(fd.NOISE_FLOOR), fd.slab_top(fd.NOISE_FLOOR, fd.CUTOFF_FRAC)
+    s_cut = fd.CUTOFF_FRAC*fd.NOISE_FLOOR
+    ys = np.repeat(y, 4, axis=0)
+    ys[0, -3:] = lc - 1.0                   ## deep in the slab
+    ys[1, -3:] = 0.5*(lc + top)             ## between log10 C and x_top: S_gw = 0 only with the cutoff
+    ys[2, -3:] = top                        ## the slab top itself
+    ys[3, -3:] = top + 1e-6                 ## just above it
+    th4 = np.repeat(th, 4, axis=0)
+    S = fd.unshift(ys, fd.NOISE_FLOOR, cutoff_frac=fd.CUTOFF_FRAC)
+    assert np.all(S[:3, -3:] == 0) and np.all(S[3, -3:] > s_cut) and np.all(S[3, -3:] < 1.001*s_cut)
+    t = {k: np.asarray(v) for k, v in post_cut.terms(th4, ys).items()}
+    for k in ('data', 'res'):
+        assert_allclose(t[k][:3], t[k][0], rtol=1e-13)
+    ## the data term steps at x_top by the small jump from S_gw = 0 to S_cut (the resolved term only where those bins
+    ## hold resolved binaries, which these rarely do)
+    assert t['data'][3] != t['data'][0] and abs(t['data'][3] - t['data'][0]) < 1.0
+    assert abs(t['res'][3] - t['res'][0]) < 1.0
+    assert np.all(np.isfinite(np.asarray(post_cut.ln_post(th4, ys))))
+    ## the 'offset' posterior's threshold is log10 C: the same y between log10 C and x_top is S_gw > 0 there
+    t_off = {k: np.asarray(v) for k, v in post.terms(th4[:2], ys[:2]).items()}
+    assert t_off['data'][1] != t_off['data'][0]
+
+
+def test_spectrum_summary_counts_truth_below_the_cutoff_as_zero():
+    '''With s_cut, true S_gw in (0, S_cut] is a zero-foreground bin, compared as 0 (the posterior is 0 or above S_cut).'''
+    s_cut = fd.CUTOFF_FRAC*fd.NOISE_FLOOR
+    truth = np.array([1e-38, 0.0, 0.5*s_cut, 1e-40])
+    S = np.tile(truth, (100, 1))
+    S[:, 2] = 0.0                            ## the posterior at a sub-cutoff truth is exactly 0
+    S[:50, 3] = 0.0
+    s = fi.spectrum_summary(S, truth, s_cut)
+    assert s['zero_truth_bins'] == 2 and s['p_zero_at_zero_truth'] == 1.0 and s['truth_in_90_fraction'] == 1.0
+    assert_allclose(s['p_zero_max_at_nonzero_truth'], 0.5)
+    ## without the cutoff the sub-cutoff truth is a nonzero bin that the all-zero posterior misses
+    s0 = fi.spectrum_summary(S, truth)
+    assert s0['zero_truth_bins'] == 1 and s0['truth_in_90_fraction'] == 0.75 and s0['p_zero_max_at_nonzero_truth'] == 1.0

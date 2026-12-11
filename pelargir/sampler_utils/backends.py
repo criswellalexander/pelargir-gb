@@ -427,7 +427,8 @@ class ShiftedSpectrumBackend(Backend):
     '''
 
     In-memory Eryn backend that also stores, as the branch supplemental 'S' of the spectrum branch,
-    S_gw = max(10**y - C, 0) of every stored step (flows Stage 3: y = log10(S_gw + C)). S is computed
+    S_gw = unshift(y) of every stored step (y = log10(S_gw + C); S_gw = 0 at or below the slab
+    top x_top = log10(C + S_cut)). S is computed
     from the stored coordinates in save_step, so its chain matches the y chain exactly, at every
     temperature and through rejections and swaps; nothing is written by the likelihood (the dynamic
     branch supplementals of Alexander's Eryn fork keep values written for rejected proposals).
@@ -436,6 +437,8 @@ class ShiftedSpectrumBackend(Backend):
     ------------------------------
     floor : float
     	C [1/Hz] (0 for y = log10 S_gw).
+    cutoff_frac : float
+    	S_cut/C of the emulator; 0 for 'offset'. (Default: 0.0)
     branch : str
     	The spectrum branch. (Default: 'spectrum')
     **kwargs :
@@ -447,9 +450,10 @@ class ShiftedSpectrumBackend(Backend):
 
     '''
 
-    def __init__(self, floor, branch='spectrum', **kwargs):
+    def __init__(self, floor, cutoff_frac=0.0, branch='spectrum', **kwargs):
         super().__init__(**kwargs)
         self.floor = float(floor)
+        self.cutoff_frac = float(cutoff_frac)
         self.branch = branch
 
     def reset(self, *args, **kwargs):
@@ -471,7 +475,7 @@ class ShiftedSpectrumBackend(Backend):
     def save_step(self, state, *args, **kwargs):
         ## S of exactly the y being stored, before the base class advances the iteration
         y = state.branches[self.branch].coords
-        self.chain_supplemental[self.branch]['S'][self.iteration] = unshift(y, self.floor)
+        self.chain_supplemental[self.branch]['S'][self.iteration] = unshift(y, self.floor, cutoff_frac=self.cutoff_frac)
         super().save_step(state, *args, **kwargs)
 
     def get_chain_supplemental(self, **kwargs):

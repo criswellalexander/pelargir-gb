@@ -12,8 +12,9 @@ is re-exported here; flows/flax_base.py is the JAX flow base built on the same d
 
 Transforms follow prototype-notebooks/pelargir-v1.0.1-flow-toy-model.ipynb: N_res dequantized with
 U(0,1), N_res and lambda_tot in log10, S_gw as x = log10(S_gw + C) (flows.data: C = NOISE_FLOOR; a bin
-with S_gw = 0 is dequantized into the slab below log10 C, and sampling returns max(10**x - C, 0);
-C = 0 for emulators saved before Stage 3), and every dimension standardized by (x - median)/half-range. The default zuko NSF has 8 transforms, each conditioner two hidden layers of
+with S_gw <= S_cut = cutoff_frac*C, S_gw = 0 alone in the 'offset' mode, is dequantized into the slab
+below x_top = log10(C + S_cut), uniformly or as a truncated Gaussian, and sampling returns 10**x - C
+above x_top, else 0; C = 0 for v2 emulators), and every dimension standardized by (x - median)/half-range. The default zuko NSF has 8 transforms, each conditioner two hidden layers of
 512 (as the flax base). Training keeps each band's best-validation weights, with the validation set
 held out by hyperprior draw.
 """
@@ -33,28 +34,31 @@ from .data import (CONTEXT_NAMES, N_POP, RHO_MIN, LAMBDA_RANGE, HYPERPRIOR, DEFA
                         DEFAULT_FBIN, DEFAULT_BINS_PER_BAND, DURATION, sample_context, model_fbins, FrequencyBand,
                         make_bands, TrainingSet, band_view, simulate, draw_training_set,
                         _standardizer, gauss_legendre_01, quadrature_convergence, load_emulator, split_by_draw,
-                        context_draws, sobol_01, qmc_convergence, log10_shifted, unshift, NOISE_FLOOR, SLAB_DEX,
-                        QMC_POINTS)
+                        context_draws, sobol_01, qmc_convergence, log10_shifted, unshift, slab_top, in_slab,
+                        censor_slab, NOISE_FLOOR, SLAB_DEX, CUTOFF_FRAC, SLAB_SHAPES, QMC_POINTS)
 
-_FORMAT = "pelargir-zuko-v3"
-## v2 saves (log10 S_gw, no floor) load as floor = slab = 0
-_FORMATS_LOADABLE = (_FORMAT, "pelargir-zuko-v2")
+_FORMAT = "pelargir-zuko-v4"
+## v3 saves (no cutoff) load as the 'offset' mode with a uniform slab; v2 saves (log10 S_gw, no floor) as
+## floor = slab = 0
+_FORMATS_LOADABLE = (_FORMAT, "pelargir-zuko-v3", "pelargir-zuko-v2")
 
 # =============================================================================
 # Flow layer (torch, zuko)
 # =============================================================================
 
 _LN10 = math.log(10.0)
+## Phi(-3): the truncated-Gaussian slab keeps the central 1 - 2 TN_TAIL of a Gaussian (+-3 sigma)
+TN_TAIL = 0.0013498980316300946
 logger = logging.getLogger('pelargir')
 
 
 class BandTransform(torch.nn.Module):
     '''
     Maps (N_res dequantized, S_gw per bin) to the flow's standardized space: log10 of N_res and
-    x = log10(S_gw + floor), then (x - median)/half-range; bins with S_gw = 0 take a slab position
-    v in [0, 1) to x = log10(floor) - slab*v. forward also returns the log Jacobian for densities in
-    physical units (log|dz/dv| for zero bins, the measure of P(S_gw = 0)). floor = 0 is the
-    pre-Stage-3 log10 S_gw.
+    x = log10(S_gw + floor), then (x - median)/half-range; slab bins (S_gw <= S_cut = cutoff_frac*floor)
+    take a slab coordinate v in [0, 1) to a position below x_top = log10(floor + S_cut) (slab_x). forward
+    also returns the log Jacobian for densities in physical units (log|dz/dv| for slab bins, the measure
+    of P(S_gw <= S_cut)). floor = 0 is the v2 transform, x = log10 S_gw; cutoff_frac = 0 the 'offset' mode.
     '''
 
     def __init__(self, nf):
@@ -63,28 +67,73 @@ class BandTransform(torch.nn.Module):
         self.register_buffer('scale', torch.ones(1 + nf, dtype=torch.float64))
         self.register_buffer('floor', torch.zeros((), dtype=torch.float64))
         self.register_buffer('slab', torch.zeros((), dtype=torch.float64))
+        ## S_cut/C (0: the 'offset' mode) and the slab shape (0 uniform, 1 truncated Gaussian)
+        self.register_buffer('cutoff_frac', torch.zeros((), dtype=torch.float64))
+        self.register_buffer('truncnorm', torch.zeros((), dtype=torch.float64))
 
-    def fit(self, N, S, rng, floor=NOISE_FLOOR, slab=SLAB_DEX):
+    def slab_x(self, v, uniform=False):
+        '''
+
+        Slab position x and log|dx/dv| from a slab coordinate v in [0, 1), as flax_base._slab_x: v = 0 is
+        the slab top x_top, v -> 1 its bottom x_top - slab; uniform (x = x_top - slab v) or a Gaussian
+        centred mid-slab with sigma = slab/6 truncated at the slab edges.
+
+        Arguments
+        ------------------------------
+        v : torch.Tensor
+        	(...,) slab coordinates in [0, 1).
+        uniform : bool
+        	Use the uniform map whatever the slab shape (for integrals over the slab). (Default: False)
+
+        Returns
+        ------------------------------
+        x : torch.Tensor
+        	(...,) slab positions log10(S_gw + C).
+        log_dxdv : torch.Tensor
+        	(...,) log|dx/dv|.
+
+        '''
+        v = torch.as_tensor(v, dtype=torch.float64, device=self.loc.device)
+        top = slab_top(self.floor, self.cutoff_frac, torch)
+        if uniform:
+            return top - self.slab*v, torch.log(self.slab).expand_as(v)
+        z = torch.special.ndtri(TN_TAIL + v*(1 - 2*TN_TAIL))
+        x_tn = top - self.slab/2 - self.slab/6*z
+        log_tn = torch.log(self.slab/6*(1 - 2*TN_TAIL)) + z**2/2 + 0.5*math.log(2*math.pi)
+        tn = self.truncnorm > 0
+        return torch.where(tn, x_tn, top - self.slab*v), torch.where(tn, log_tn, torch.log(self.slab).expand_as(v))
+
+    def fit(self, N, S, rng, floor=NOISE_FLOOR, slab=SLAB_DEX, cutoff_frac=CUTOFF_FRAC, slab_shape='uniform'):
+        if slab_shape not in SLAB_SHAPES:
+            raise ValueError("slab_shape must be one of {}, got {!r}".format(SLAB_SHAPES, slab_shape))
+        if cutoff_frac < 0:
+            raise ValueError("cutoff_frac must be >= 0, got {}".format(cutoff_frac))
+        ## with C = 0 there is no slab and S_cut = cutoff_frac*C = 0 whatever the fraction: record it as 0
+        cutoff_frac = cutoff_frac if floor > 0 else 0.0
         S = np.asarray(S, dtype=np.float64)
         zero = S == 0
         if np.any(S < 0) or (floor <= 0 and zero.any()):
             raise ValueError("S_gw must be positive in every bin with floor = 0 (and non-negative with floor > 0); "
                              "{} of {} values are not".format(int(np.sum(S < 0) + (floor <= 0)*np.sum(zero)), S.size))
+        self.floor.fill_(float(floor))
+        self.slab.fill_(float(slab))
+        self.cutoff_frac.fill_(float(cutoff_frac))
+        self.truncnorm.fill_(float(slab_shape == 'truncnorm'))
         lN = np.log10(np.asarray(N) + rng.uniform(size=len(N)))
         lS = np.log10(S + floor)
-        if zero.any():
-            lS[zero] = np.log10(floor) - slab*rng.uniform(size=int(zero.sum()))
+        sl = in_slab(S, floor, cutoff_frac)
+        if sl.any():
+            lS[sl] = self.slab_x(rng.uniform(size=int(sl.sum())))[0].cpu().numpy()
         med, half = _standardizer(np.column_stack([lN, lS]))
         self.loc.copy_(torch.as_tensor(med))
         self.scale.copy_(torch.as_tensor(half))
-        self.floor.fill_(float(floor))
-        self.slab.fill_(float(slab))
         return self
 
-    def forward(self, N_deq, S, v=None):
+    def forward(self, N_deq, S, v=None, uniform_slab=False):
         '''
         z (..., 1+nf) and log|det| (...,) for dequantized counts N_deq (...,) and S (..., nf); v (..., nf)
-        are the slab positions of the zero bins (None when there are none).
+        are the slab coordinates of the slab bins, S_gw <= S_cut (None when there are none), mapped by the
+        slab shape, or uniformly with uniform_slab (integrals over the slab).
         '''
         N_deq, S = N_deq.to(torch.float64), S.to(torch.float64)
         w = S + self.floor
@@ -92,19 +141,22 @@ class BandTransform(torch.nn.Module):
             lS = torch.log10(w)
             ldS = -torch.log(w*_LN10*self.scale[1:])
         else:
-            zero = S == 0
-            w_safe = torch.where(zero, torch.ones_like(w), w)
-            lf = torch.log10(torch.where(self.floor > 0, self.floor, torch.ones_like(self.floor)))
-            lS = torch.where(zero, lf - self.slab*v.to(torch.float64), torch.log10(w_safe))
-            ldS = torch.where(zero, torch.log(self.slab/self.scale[1:]).expand_as(w), -torch.log(w_safe*_LN10*self.scale[1:]))
+            sl = in_slab(S, self.floor, self.cutoff_frac)
+            w_safe = torch.where(sl, torch.ones_like(w), w)
+            x_sl, ldv = self.slab_x(v, uniform=uniform_slab)
+            lS = torch.where(sl, x_sl, torch.log10(w_safe))
+            ldS = torch.where(sl, ldv - torch.log(self.scale[1:]), -torch.log(w_safe*_LN10*self.scale[1:]))
         z = (torch.cat([torch.log10(N_deq)[..., None], lS], dim=-1) - self.loc)/self.scale
         logdet = -torch.log(N_deq*_LN10*self.scale[0]) + torch.sum(ldS, dim=-1)
         return z, logdet
 
     def inverse(self, z):
-        '''(N_res, S_gw) from z; N_res is the floor of the dequantized count, S_gw = max(10**x - floor, 0).'''
+        '''(N_res, S_gw) from z; N_res is the floor of the dequantized count, S_gw = 10**x - floor above the slab
+        top x_top = log10(floor + S_cut) and 0 at or below it (flows.data.unshift).'''
         x = 10**(z.to(torch.float64)*self.scale + self.loc)
-        return torch.floor(x[..., 0]), torch.clamp(x[..., 1:] - self.floor, min=0.0)
+        S = x[..., 1:]
+        return torch.floor(x[..., 0]), torch.where(S > self.floor*(1 + self.cutoff_frac), S - self.floor,
+                                                   torch.zeros_like(S))
 
 
 class ContextTransform(torch.nn.Module):
@@ -175,8 +227,9 @@ class BandFlow(torch.nn.Module):
     def device(self):
         return self.transform.loc.device
 
-    def fit_transforms(self, context, N, S, rng, floor=NOISE_FLOOR, slab=SLAB_DEX):
-        self.transform.fit(N, S, rng, floor, slab)
+    def fit_transforms(self, context, N, S, rng, floor=NOISE_FLOOR, slab=SLAB_DEX, cutoff_frac=CUTOFF_FRAC,
+                       slab_shape='uniform'):
+        self.transform.fit(N, S, rng, floor, slab, cutoff_frac, slab_shape)
         self.context_transform.fit(context)
         return self
 
@@ -190,10 +243,11 @@ class BandFlow(torch.nn.Module):
     def log_prob(self, context, N, S, n_quad=32, n_qmc=QMC_POINTS):
         '''
         log P(N_res = N, S_gw = S | context), shape (M,), for context (M, 8) or (1, 8), integer N (M,), S (M, nf),
-        with a point mass at S_gw = 0. Rows with S_gw > 0 in every bin: log int_0^1 q(N + u, S) du by
+        with a point mass P(S_gw <= S_cut) at the slab (S_gw = 0 in the 'offset' mode). Rows with S_gw > S_cut
+        in every bin: log int_0^1 q(N + u, S) du by
         Gauss-Legendre over u, with the transform Jacobian (S_gw per Hz^-1); the spline integrand has kinks,
         so the error falls only as ~n_quad^-2 in the worst cases (see quadrature_convergence). Rows with a
-        zero bin: the count and the zero bins' slab positions integrated jointly by n_qmc scrambled Sobol
+        slab bin: the count and the slab bins' positions integrated jointly by n_qmc scrambled Sobol
         points (qmc_convergence).
         '''
         dev = self.device
@@ -202,9 +256,9 @@ class BandFlow(torch.nn.Module):
         S = torch.as_tensor(np.asarray(S, dtype=np.float64), device=dev)
         M = N.shape[0]
         c = c.expand(M, -1) if c.shape[0] == 1 else c
-        zero_rows = (S == 0).any(dim=-1)
+        zero_rows = in_slab(S, float(self.transform.floor), float(self.transform.cutoff_frac)).any(dim=-1)
         if bool(zero_rows.any()) and float(self.transform.floor) <= 0:
-            raise ValueError("S_gw = 0 in band {}, which this emulator (floor 0, saved before Stage 3) can't "
+            raise ValueError("S_gw = 0 in band {}, which this emulator (floor 0, format v2) can't "
                              "represent".format(self.band.index))
         out = torch.empty(M, dtype=torch.float64, device=dev)
         pos = ~zero_rows
@@ -220,8 +274,10 @@ class BandFlow(torch.nn.Module):
             pts = torch.as_tensor(sobol_01(n_qmc, 1 + self.band.nf), device=dev)
             Nz, Sz, cz, Mz = N[zero_rows], S[zero_rows], c[zero_rows], int(zero_rows.sum())
             K = pts.shape[0]
+            ## uniform map over the slab: the slab mass doesn't depend on it, and the truncated Gaussian's
+            ## weight |dx/dv| grows ~90x at the slab edges (flax_base._log_prob_band_qmc)
             z, logdet = self.transform(Nz[None, :] + pts[:, :1], Sz.expand(K, *Sz.shape),
-                                       pts[:, None, 1:].expand(K, Mz, self.band.nf))
+                                       pts[:, None, 1:].expand(K, Mz, self.band.nf), uniform_slab=True)
             lq = self.log_prob_z(cz.expand(K, *cz.shape).reshape(K*Mz, -1), z.reshape(K*Mz, -1))
             out[zero_rows] = torch.logsumexp(lq.to(torch.float64).reshape(K, Mz) + logdet, dim=0) - math.log(K)
         return out
@@ -254,7 +310,7 @@ class BandFlow(torch.nn.Module):
 
 
 def train_band_flow(flow, context, N, S, n_epochs=500, batch_size=4096, lr=1e-4, val_frac=0.1, seed=0, progress=True,
-                    draws=None, floor=NOISE_FLOOR):
+                    draws=None, floor=NOISE_FLOOR, cutoff_frac=CUTOFF_FRAC, slab_shape='uniform'):
     '''
 
     Fit flow's transforms and train it by maximum likelihood in the standardized space (as in the
@@ -287,8 +343,13 @@ def train_band_flow(flow, context, N, S, n_epochs=500, batch_size=4096, lr=1e-4,
     draws : numpy.ndarray or None
     	(M,) hyperprior draw of each row; None treats rows with equal contexts as one draw. (Default: None)
     floor : float
-    	C of x = log10(S_gw + C); bins with S_gw = 0 are dequantized into the slab below log10 C, afresh
-    	each epoch (fixed for the validation set). 0 is the pre-Stage-3 log10 S_gw. (Default: NOISE_FLOOR)
+    	C of x = log10(S_gw + C); bins with S_gw <= S_cut are dequantized into the slab below
+    	x_top = log10(C + S_cut), afresh each epoch (fixed for the validation set). 0 is the v2 transform,
+    	log10 S_gw. (Default: NOISE_FLOOR)
+    cutoff_frac : float
+    	S_cut/C: 0 is the 'offset' mode (only S_gw = 0 in the slab), > 0 'offset-cutoff'. (Default: CUTOFF_FRAC)
+    slab_shape : str
+    	'uniform' or 'truncnorm' slab dequantization (flows.data.SLAB_SHAPES). (Default: 'uniform')
 
     Returns
     ------------------------------
@@ -301,13 +362,13 @@ def train_band_flow(flow, context, N, S, n_epochs=500, batch_size=4096, lr=1e-4,
     dev = flow.device
     val, trn = split_by_draw(context_draws(context) if draws is None else draws, val_frac, rng)
     n_val = val.size
-    flow.fit_transforms(context[trn], N[trn], S[trn], rng, floor=floor)
+    flow.fit_transforms(context[trn], N[trn], S[trn], rng, floor=floor, cutoff_frac=cutoff_frac, slab_shape=slab_shape)
 
     c_all = flow._context(context)
     N_t = torch.as_tensor(np.asarray(N), dtype=torch.float64, device=dev)
     S_t = torch.as_tensor(np.asarray(S), dtype=torch.float64, device=dev)
-    ## slab positions for the zero bins (drawn only when there are zeros, so zero-free training is unchanged)
-    has_zero = bool(np.any(np.asarray(S) == 0))
+    ## slab coordinates for the slab bins (drawn only when there are any, so slab-free training is unchanged)
+    has_zero = bool(np.any(in_slab(np.asarray(S), floor, cutoff_frac)))
     slab_v = lambda n: torch.as_tensor(rng.uniform(size=(n, flow.band.nf)), device=dev) if has_zero else None
     ## fixed dequantization for the validation loss, so it is comparable across epochs
     z_val = flow.transform(N_t[val] + torch.as_tensor(rng.uniform(size=n_val), device=dev), S_t[val], slab_v(n_val))[0]
@@ -374,15 +435,28 @@ class BandedFlowEmulator(torch.nn.Module):
 
     @property
     def floor(self):
-        '''C of x = log10(S_gw + C), shared by every band (0 for emulators saved before Stage 3).'''
+        '''C of x = log10(S_gw + C), shared by every band (0 for v2 emulators, x = log10 S_gw).'''
         floors = {float(f.transform.floor) for f in self.flows}
         if len(floors) != 1:
             raise ValueError("bands have different floors: {}".format(sorted(floors)))
         return floors.pop()
 
+    @property
+    def cutoff_frac(self):
+        '''S_cut/C, shared by every band: 0 for the 'offset' mode (and every save before v4).'''
+        fracs = {float(f.transform.cutoff_frac) for f in self.flows}
+        if len(fracs) != 1:
+            raise ValueError("bands have different cutoff fractions: {}".format(sorted(fracs)))
+        return fracs.pop()
+
+    @property
+    def zero_handling(self):
+        ''''offset' (only S_gw = 0 in the slab) or 'offset-cutoff' (S_gw <= cutoff_frac*C).'''
+        return 'offset-cutoff' if self.cutoff_frac > 0 else 'offset'
+
     def log_prob(self, context, N_bands, S, n_quad=32, n_qmc=QMC_POINTS):
         '''
-        Sum over bands of log P(N_band, S_band | context), shape (M,), with a point mass at S_gw = 0
+        Sum over bands of log P(N_band, S_band | context), shape (M,), with a point mass at the slab
         (BandFlow.log_prob). context (M, 8); N_bands (n_bands,) or (M, n_bands); S (Nf',) or (M, Nf') on fbins[1:].
         '''
         context = np.atleast_2d(context)
@@ -478,9 +552,10 @@ class BandedFlowEmulator(torch.nn.Module):
                  for b in meta['bands']]
         em = cls(bands, fbins, **meta['flow_kwargs'])
         state = torch.load(os.path.join(directory, name), map_location=device)
-        ## v2 saves predate the floor and slab buffers: they are the floor = 0 (log10 S_gw) transform
+        ## v2 saves predate the floor and slab buffers (the floor = 0, log10 S_gw transform), v3 saves the
+        ## cutoff and slab-shape buffers (the 'offset' mode with a uniform slab)
         for j in range(len(bands)):
-            for buf in ('floor', 'slab'):
+            for buf in ('floor', 'slab', 'cutoff_frac', 'truncnorm'):
                 state.setdefault('flows.{}.transform.{}'.format(j, buf), torch.zeros((), dtype=torch.float64))
         em.load_state_dict(state)
         return em.to(device).eval()
@@ -490,8 +565,8 @@ def train_emulator(ts, bands=None, device='cpu', flow_kwargs=None, **train_kwarg
     '''
 
     Train a BandedFlowEmulator on a TrainingSet, one band at a time, on x = log10(S_gw + C) with
-    zero bins dequantized (train_band_flow's floor); each band's validation set holds out whole
-    hyperprior draws (TrainingSet.draw_index).
+    slab bins dequantized (train_band_flow's floor, cutoff_frac and slab_shape); each band's validation
+    set holds out whole hyperprior draws (TrainingSet.draw_index).
 
     Arguments
     ------------------------------
@@ -511,8 +586,8 @@ def train_emulator(ts, bands=None, device='cpu', flow_kwargs=None, **train_kwarg
     emulator : BandedFlowEmulator
     	The trained emulator (best-validation weights), in eval mode.
     histories : list of dict
-    	Per-band train_band_flow histories, plus 'zero_fraction' (the fraction of the band's S_gw values
-    	that are 0).
+    	Per-band train_band_flow histories, plus 'slab_fraction' (the fraction of the band's S_gw values in
+    	the slab, S_gw <= S_cut), 'zero_fraction' (the fraction that are 0) and 'cutoff_frac'.
 
     '''
     bands = make_bands(ts.fs) if bands is None else bands
@@ -522,6 +597,9 @@ def train_emulator(ts, bands=None, device='cpu', flow_kwargs=None, **train_kwarg
     for f in progress_bar(em.flows, desc='bands', unit='band', enabled=train_kwargs.get('progress', True)):
         context, N, S = band_view(ts, f.band)
         h = train_band_flow(f, context, N, S, draws=draws, **train_kwargs)
+        t = f.transform
+        h['slab_fraction'] = float(np.mean(in_slab(np.asarray(S), float(t.floor), float(t.cutoff_frac))))
         h['zero_fraction'] = float(np.mean(np.asarray(S) == 0))
+        h['cutoff_frac'] = float(t.cutoff_frac)
         histories.append(h)
     return em.eval(), histories

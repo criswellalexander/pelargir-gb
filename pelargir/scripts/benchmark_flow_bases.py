@@ -144,13 +144,15 @@ def main(args):
                 c_sim = np.repeat(contexts[i:i+1], args.n_sim, axis=0)
                 N_sim = np.stack([nres_f[i][:, b.slice].sum(axis=1) for b in bands], axis=1)
                 N_fl, S_fl = em.sample(np.repeat(contexts[i:i+1], args.n_flow, axis=0))
-                lp_sim = em.log_prob(c_sim, N_sim, psd[i], n_quad=32)
+                ## simulator values in the slab are what the emulator emits as 0
+                S_sim = fd.censor_slab(psd[i], em.floor, em.cutoff_frac)
+                lp_sim = em.log_prob(c_sim, N_sim, S_sim, n_quad=32)
                 lp_fl = em.log_prob(c_sim, N_fl[:args.n_sim], S_fl[:args.n_sim], n_quad=32)
                 gaps.append(float(lp_sim.mean() - lp_fl.mean()))
                 for j, b in enumerate(bands):
                     ## in the flows' variable x = log10(S_gw + C), finite where S_gw = 0; bins the simulator never
                     ## moves (always 0) have no scatter to compare against
-                    ls, lf = fd.log10_shifted(psd[i][:, b.slice], em.floor), fd.log10_shifted(S_fl[:, b.slice], em.floor)
+                    ls, lf = fd.log10_shifted(S_sim[:, b.slice], em.floor), fd.log10_shifted(S_fl[:, b.slice], em.floor)
                     sd = ls.std(0)
                     ok = sd > 0
                     ks.append(float(ss.ks_2samp(N_sim[:, j], N_fl[:, j]).statistic))

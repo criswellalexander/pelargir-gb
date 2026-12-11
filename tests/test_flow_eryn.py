@@ -117,7 +117,16 @@ def test_short_run(post, tempering, tmp_path):
     assert_array_equal(loaded.S, res.S)
     ## (a parameter that never moved has a NaN autocorrelation time, so compare the serialized form)
     assert json.dumps(loaded.meta) == json.dumps(res.meta)
-    ## a result saved before Stage 3 has no S: its y is log10 S_gw
+    ## a result saved without S (C = 0): its y is log10 S_gw
     old = fe.ErynResult(res.theta, res.y, res.log_like, res.log_prior, res.betas, res.meta)
     old.save(tmp_path/"old.npz")
     assert_allclose(fe.ErynResult.load(tmp_path/"old.npz").S, 10**res.y, rtol=1e-15)
+    assert res.meta['settings']['cutoff_frac'] == 0.0
+
+
+def test_short_run_offset_cutoff(post_cut):
+    '''An 'offset-cutoff' run: the S chain is unshift with the cutoff (0 up to log10(C + S_cut)), recorded in the meta.'''
+    res = fe.run_eryn(post_cut, 10, ntemps=2, nwalkers=8, init='truth', seed=4, progress=False)
+    assert np.all(np.isfinite(res.theta)) and np.all(np.isfinite(res.log_like))
+    assert_array_equal(res.S, fd.unshift(res.y, post_cut.floor, cutoff_frac=post_cut.cutoff_frac))
+    assert res.meta['settings']['cutoff_frac'] == fd.CUTOFF_FRAC

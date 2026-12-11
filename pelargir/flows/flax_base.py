@@ -10,15 +10,16 @@ log densities compose under an outer jit / grad / vmap (the entry point for NUTS
 BandedFlowEmulator.jax_log_prob).
 
 Transforms are as follows: N_res dequantized with U(0,1); log10 of N_res and x = log10(S_gw + C)
-per bin (flows.data: C = NOISE_FLOOR; a bin with S_gw = 0 is dequantized to x uniform on
-[log10 C - slab, log10 C]; C = 0 for emulators saved before Stage 3), and lambda_tot already in the
+per bin (flows.data: C = NOISE_FLOOR; a bin with S_gw <= S_cut = cutoff_frac*C, S_gw = 0 alone in the
+'offset' mode, is dequantized into the slab [x_top - slab, x_top], x_top = log10(C + S_cut), uniformly
+or as a truncated Gaussian; C = 0 for v2 emulators), and lambda_tot already in the
 context; every dimension standardized by (x - median)/half-range. Each data dimension is then
 scaled by B/max|z| over the training set, so the training data fill [-B, B]; the splines act on
 [-B-1, B+1] and are the identity outside. log_prob integrates the count dequantization out by
-Gauss-Legendre over u (rows with a zero bin: jointly with the zero bins' slab positions, by
-scrambled Sobol points) and includes every transform's Jacobian, so it is the density of
-(N_res, S_gw) in physical units, with a point mass at S_gw = 0; log_prob_x is the density of
-(N_res, x), the variable inference samples. sample returns S_gw = max(10**x - C, 0).
+Gauss-Legendre over u (rows with a slab bin: jointly with the slab bins' positions, by scrambled
+Sobol points) and includes every transform's Jacobian, so it is the density of (N_res, S_gw) in
+physical units, with a point mass P(S_gw <= S_cut) at the slab; log_prob_x is the density of
+(N_res, x), the variable inference samples. sample returns S_gw = 10**x - C above x_top, else 0.
 
 Training keeps each band's best-validation weights (the validation set holds out whole hyperprior
 draws); the last epoch's are saved beside them.
@@ -45,15 +46,17 @@ from flax import nnx
 from ..log_utils import progress_bar, format_seconds
 
 from .data import (CONTEXT_NAMES, FrequencyBand, make_bands, band_view, _standardizer, gauss_legendre_01,
-                   split_by_draw, context_draws, sobol_01, NOISE_FLOOR, SLAB_DEX, QMC_POINTS)
+                   split_by_draw, context_draws, sobol_01, slab_top, in_slab, NOISE_FLOOR, SLAB_DEX, CUTOFF_FRAC,
+                   SLAB_SHAPES, QMC_POINTS)
 
 _LN10 = math.log(10.0)
 logger = logging.getLogger('pelargir')
-_FORMAT = "pelargir-flax-nnx-v3"
-## v2 saves (log10 S_gw, no floor) load as floor = slab = 0
-_FORMATS_LOADABLE = (_FORMAT, "pelargir-flax-nnx-v2")
+_FORMAT = "pelargir-flax-nnx-v4"
+## v3 saves (no cutoff) load as the 'offset' mode with a uniform slab; v2 saves (log10 S_gw, no floor) as
+## floor = slab = 0
+_FORMATS_LOADABLE = (_FORMAT, "pelargir-flax-nnx-v3", "pelargir-flax-nnx-v2")
 DTYPES = {'float32': jnp.float32, 'float64': jnp.float64}
-## flow evaluations per call of the scrambled-Sobol density (points x rows), so rows with zeros go through in
+## flow evaluations per call of the scrambled-Sobol density (points x rows), so rows with slab bins go through in
 ## fixed-size chunks that fit an 8 GB GPU
 QMC_EVALS_PER_CALL = 2**16
 
@@ -67,8 +70,11 @@ class BandTransform(NamedTuple):
     loc: object           ## (1+nf,) medians of log10 x
     scale: object         ## (1+nf,) half-ranges of log10 x
     spline_scale: object  ## (1+nf,) B/max|z|, so the training data fill [-B, B]
-    floor: object = 0.0   ## C [1/Hz] of log10(S_gw + C); 0 for emulators saved before Stage 3
-    slab: object = 0.0    ## width [dex] of the slab below log10 C that S_gw = 0 is dequantized into
+    ## the scalar fields below are Python floats (fit_band_transform, load)
+    floor: object = 0.0   ## C [1/Hz] of log10(S_gw + C); 0 for v2 emulators (x = log10 S_gw)
+    slab: object = 0.0    ## width [dex] of the slab below x_top that S_gw <= S_cut is dequantized into
+    cutoff_frac: object = 0.0  ## S_cut/C; 0 is the 'offset' mode (and every save before v4)
+    truncnorm: object = 0.0    ## slab shape: 0 uniform, 1 truncated Gaussian (numeric: the transform is a jit pytree)
 
 
 class ContextTransform(NamedTuple):
@@ -77,11 +83,56 @@ class ContextTransform(NamedTuple):
     scale: object
 
 
-def fit_band_transform(N, S, rng, B, floor=NOISE_FLOOR, slab=SLAB_DEX):
+## Phi(-3): the truncated-Gaussian slab keeps the central 1 - 2 TN_TAIL of a Gaussian (+-3 sigma)
+TN_TAIL = 0.0013498980316300946
+
+
+def _slab_x(t, v, uniform=False):
+    '''
+
+    Slab position x and log|dx/dv| from a dequantization coordinate v in [0, 1): v = 0 is the slab top
+    x_top = log10(C + S_cut), v -> 1 its bottom x_top - slab. Uniform: x = x_top - slab v. Truncated
+    Gaussian (t.truncnorm = 1): x = x_top - slab/2 - (slab/6) z, z = Phi^-1(a + v (1 - 2a)), a = Phi(-3),
+    i.e. a Gaussian centred mid-slab with sigma = slab/6 cut at the slab edges (as ng20astromethods'
+    slab_positions). Either way, integrating the flow density in x over the slab is the integral over v
+    with the weight |dx/dv|.
+
+    Arguments
+    ------------------------------
+    t : BandTransform
+    	Fitted transform (floor, slab, cutoff_frac, truncnorm).
+    v : array
+    	(...,) dequantization coordinates in [0, 1).
+    uniform : bool
+    	Static: use the uniform map whatever t.truncnorm (integrals over the slab), never forming the truncated
+    	Gaussian's arrays. (Default: False)
+
+    Returns
+    ------------------------------
+    x : jax.Array
+    	(...,) slab positions log10(S_gw + C).
+    log_dxdv : jax.Array
+    	(...,) log|dx/dv|.
+
+    '''
+    v = jnp.asarray(v, jnp.float64)
+    top = slab_top(t.floor, t.cutoff_frac, jnp)
+    if uniform:
+        return top - t.slab*v, jnp.log(t.slab)*jnp.ones_like(v)
+    ## the uniform branch is also the truncated Gaussian's argument, kept finite where unused
+    z = jax.scipy.special.ndtri(TN_TAIL + v*(1 - 2*TN_TAIL))
+    x_tn = top - t.slab/2 - t.slab/6*z
+    log_tn = jnp.log(t.slab/6*(1 - 2*TN_TAIL)) + z**2/2 + 0.5*jnp.log(2*jnp.pi)
+    tn = t.truncnorm > 0
+    return jnp.where(tn, x_tn, top - t.slab*v), jnp.where(tn, log_tn, jnp.log(t.slab)*jnp.ones_like(v))
+
+
+def fit_band_transform(N, S, rng, B, floor=NOISE_FLOOR, slab=SLAB_DEX, cutoff_frac=CUTOFF_FRAC, slab_shape='uniform'):
     '''
 
     BandTransform from training counts N (M,) and spectra S (M, nf): N dequantized with rng, and with
-    floor > 0, zero bins dequantized into the slab below log10(floor), before the median/half-range fit.
+    floor > 0, slab bins (S_gw <= S_cut = cutoff_frac*floor) dequantized into the slab below
+    x_top = log10(floor + S_cut), before the median/half-range fit.
 
     Arguments
     ------------------------------
@@ -94,9 +145,14 @@ def fit_band_transform(N, S, rng, B, floor=NOISE_FLOOR, slab=SLAB_DEX):
     B : float
     	The fitted data fill [-B, B].
     floor : float
-    	C of x = log10(S_gw + C); 0 is the pre-Stage-3 log10 S_gw. (Default: NOISE_FLOOR)
+    	C of x = log10(S_gw + C); 0 is the v2 transform, x = log10 S_gw. (Default: NOISE_FLOOR)
     slab : float
-    	Width [dex] of the zero slab. (Default: SLAB_DEX)
+    	Width [dex] of the slab. (Default: SLAB_DEX)
+    cutoff_frac : float
+    	S_cut/C; 0 is the 'offset' mode (only S_gw = 0 in the slab). Recorded as 0 with floor = 0.
+    	(Default: CUTOFF_FRAC)
+    slab_shape : str
+    	'uniform' or 'truncnorm' (flows.data.SLAB_SHAPES). (Default: 'uniform')
 
     Returns
     ------------------------------
@@ -104,20 +160,30 @@ def fit_band_transform(N, S, rng, B, floor=NOISE_FLOOR, slab=SLAB_DEX):
     	The fitted transform.
 
     '''
+    if slab_shape not in SLAB_SHAPES:
+        raise ValueError("slab_shape must be one of {}, got {!r}".format(SLAB_SHAPES, slab_shape))
+    if cutoff_frac < 0:
+        raise ValueError("cutoff_frac must be >= 0, got {}".format(cutoff_frac))
+    ## with C = 0 there is no slab and S_cut = cutoff_frac*C = 0 whatever the fraction: record it as 0
+    cutoff_frac = cutoff_frac if floor > 0 else 0.0
     S = np.asarray(S, dtype=np.float64)
     zero = S == 0
     if np.any(S < 0) or (floor <= 0 and zero.any()):
         raise ValueError("S_gw must be positive in every bin with floor = 0 (and non-negative with floor > 0); "
                          "{} of {} values are not".format(int(np.sum(S < 0) + (floor <= 0)*np.sum(zero)), S.size))
+    ## scalar fields stay Python floats (traced as scalars under jit): every device array costs its own allocation,
+    ## ~2 MiB each under XLA_PYTHON_CLIENT_ALLOCATOR=platform, which adds up over ~100 bands on an 8 GB GPU
+    t = BandTransform(None, None, None, float(floor), float(slab), float(cutoff_frac), float(slab_shape == 'truncnorm'))
     lN = np.log10(np.asarray(N) + rng.uniform(size=len(N)))
     lS = np.log10(S + floor)
-    if zero.any():
-        lS[zero] = np.log10(floor) - slab*rng.uniform(size=int(zero.sum()))
+    sl = in_slab(S, floor, cutoff_frac)
+    if sl.any():
+        lS[sl] = np.asarray(_slab_x(t, rng.uniform(size=int(sl.sum())))[0])
     x = np.column_stack([lN, lS])
     med, half = _standardizer(x)
     zmax = np.max(np.abs((x - med)/half), axis=0)
-    return BandTransform(jnp.asarray(med), jnp.asarray(half), jnp.asarray(B/np.where(zmax > 0, zmax, 1.0)),
-                         jnp.asarray(float(floor)), jnp.asarray(float(slab)))
+    return t._replace(loc=jnp.asarray(med), scale=jnp.asarray(half),
+                      spline_scale=jnp.asarray(B/np.where(zmax > 0, zmax, 1.0)))
 
 
 def fit_context_transform(context):
@@ -125,7 +191,7 @@ def fit_context_transform(context):
     return ContextTransform(jnp.asarray(med), jnp.asarray(half))
 
 
-def band_forward(t, N_deq, S, v=None):
+def band_forward(t, N_deq, S, v=None, uniform_slab=False):
     '''
 
     The band's flow-space point y and the log Jacobian, from dequantized counts and S_gw.
@@ -137,18 +203,20 @@ def band_forward(t, N_deq, S, v=None):
     N_deq : array
     	(...,) dequantized counts N + u.
     S : array
-    	(..., nf) S_gw >= 0 (> 0 where v is None or t.floor = 0).
+    	(..., nf) S_gw >= 0 (> S_cut where v is None; > 0 where t.floor = 0).
     v : array or None
-    	(..., nf) slab positions in [0, 1) for the bins with S_gw = 0 (ignored elsewhere); None when
-    	there are no zeros. (Default: None)
+    	(..., nf) slab coordinates in [0, 1) (_slab_x) for the slab bins, S_gw <= S_cut (ignored
+    	elsewhere); None when there are none. (Default: None)
+    uniform_slab : bool
+    	Static: map v uniformly over the slab whatever the slab shape (integrals over the slab). (Default: False)
 
     Returns
     ------------------------------
     y : jax.Array
     	(..., 1+nf) flow-space point.
     logdet : jax.Array
-    	(...,) log|dy/dN_deq| + sum over nonzero bins of log|dy/dS| + sum over zero bins of log|dy/dv|
-    	(the measure that integrates the flow density over the slab into P(S_gw = 0)).
+    	(...,) log|dy/dN_deq| + sum over bins above the slab of log|dy/dS| + sum over slab bins of
+    	log|dy/dv| (the measure that integrates the flow density over the slab into P(S_gw <= S_cut)).
 
     '''
     N_deq, S = jnp.asarray(N_deq, jnp.float64), jnp.asarray(S, jnp.float64)
@@ -157,12 +225,12 @@ def band_forward(t, N_deq, S, v=None):
         lS = jnp.log10(w)
         ldS = -jnp.log(w*_LN10*t.scale[1:]/t.spline_scale[1:])
     else:
-        zero = S == 0
+        sl = in_slab(S, t.floor, t.cutoff_frac)
         ## safe branches: log10 of a zero is never formed, so gradients stay finite
-        w_safe = jnp.where(zero, 1.0, w)
-        lf = jnp.log10(jnp.where(t.floor > 0, t.floor, 1.0))
-        lS = jnp.where(zero, lf - t.slab*jnp.asarray(v, jnp.float64), jnp.log10(w_safe))
-        ldS = jnp.where(zero, jnp.log(t.slab*t.spline_scale[1:]/t.scale[1:]),
+        w_safe = jnp.where(sl, 1.0, w)
+        x_sl, ldv = _slab_x(t, v, uniform_slab)
+        lS = jnp.where(sl, x_sl, jnp.log10(w_safe))
+        ldS = jnp.where(sl, ldv + jnp.log(t.spline_scale[1:]/t.scale[1:]),
                         -jnp.log(w_safe*_LN10*t.scale[1:]/t.spline_scale[1:]))
     lx = jnp.concatenate([jnp.log10(N_deq)[..., None], lS], axis=-1)
     y = (lx - t.loc)/t.scale*t.spline_scale
@@ -201,9 +269,11 @@ def band_forward_x(t, N_deq, x):
 
 
 def band_inverse(t, y):
-    '''(N_res, S_gw) from y; N_res is the floor of the dequantized count, S_gw = max(10**x - C, 0).'''
+    '''(N_res, S_gw) from y; N_res is the floor of the dequantized count, S_gw = 10**x - C above the slab top
+    x_top = log10(C + S_cut) and 0 at or below it (flows.data.unshift).'''
     x = 10**(jnp.asarray(y, jnp.float64)/t.spline_scale*t.scale + t.loc)
-    return jnp.floor(x[..., 0]), jnp.maximum(x[..., 1:] - t.floor, 0.0)
+    S = x[..., 1:]
+    return jnp.floor(x[..., 0]), jnp.where(S > t.floor*(1 + t.cutoff_frac), S - t.floor, 0.0)
 
 
 def context_forward(ct, context):
@@ -301,15 +371,19 @@ def _log_prob_band(model, t, ct, context, N, S, n_quad):
 @jax.jit
 def _log_prob_band_qmc(model, t, ct, context, N, S, pts):
     '''
-    log P(N_res = N, S_gw = S | context), shape (M,), for rows with S_gw = 0 in some bins: the
-    integral over the count dequantization u and those bins' slab positions v, by the K points
-    pts = (u, v...) (K, 1+nf) in [0, 1). Bins with S_gw > 0 use their exact transform.
+    log P(N_res = N, S_gw = S | context), shape (M,), for rows with slab bins (S_gw <= S_cut): the
+    integral over the count dequantization u and those bins' slab coordinates v, by the K points
+    pts = (u, v...) (K, 1+nf) in [0, 1), v mapped uniformly over the slab. Bins with S_gw > S_cut use their exact
+    transform.
     '''
     c = context_forward(ct, context).astype(model.dtype)
     N = jnp.asarray(N, jnp.float64)
     K, M = pts.shape[0], N.shape[0]
+    ## the slab mass is the same whatever the map from v to the slab, so integrate with the uniform one: its
+    ## weight |dx/dv| = slab is flat, while the truncated Gaussian's grows ~90x at the slab edges and its
+    ## importance weights blow up over several slab bins (the slab shape only sets the training dequantization)
     y, logdet = band_forward(t, N[None, :] + pts[:, :1], jnp.broadcast_to(S, (K,) + S.shape),
-                             jnp.broadcast_to(pts[:, None, 1:], (K,) + S.shape))
+                             jnp.broadcast_to(pts[:, None, 1:], (K,) + S.shape), uniform_slab=True)
     lq = model.log_prob(y.astype(model.dtype).reshape(K*M, -1), jnp.broadcast_to(c, (K,) + c.shape).reshape(K*M, -1))
     lq = lq.astype(jnp.float64).reshape(K, M) + logdet
     return jax.scipy.special.logsumexp(lq, axis=0) - jnp.log(K)
@@ -425,18 +499,20 @@ class BandFlow:
     def n_params(self):
         return int(sum(np.size(v) for v in jax.tree_util.tree_leaves(nnx.state(self.model, nnx.Param))))
 
-    def fit_transforms(self, context, N, S, rng, floor=NOISE_FLOOR, slab=SLAB_DEX):
-        self.transform = fit_band_transform(N, S, rng, self.kwargs['B'], floor, slab)
+    def fit_transforms(self, context, N, S, rng, floor=NOISE_FLOOR, slab=SLAB_DEX, cutoff_frac=CUTOFF_FRAC,
+                       slab_shape='uniform'):
+        self.transform = fit_band_transform(N, S, rng, self.kwargs['B'], floor, slab, cutoff_frac, slab_shape)
         self.context_transform = fit_context_transform(context)
         return self
 
     def log_prob(self, context, N, S, n_quad=32, n_qmc=QMC_POINTS):
         '''
 
-        log P(N, S | context) with a point mass at S_gw = 0. Rows with S_gw > 0 in every bin use
-        Gauss-Legendre over the count dequantization (exact, and differentiable in context and S: traced
-        inputs always take this path); rows with a zero bin integrate the count and their zero bins' slab
-        positions jointly by n_qmc scrambled Sobol points.
+        log P(N, S | context) with a point mass P(S_gw <= S_cut) at the slab (S_gw = 0 in the 'offset'
+        mode). Rows with S_gw > S_cut in every bin use Gauss-Legendre over the count dequantization
+        (exact, and differentiable in context and S: traced inputs always take this path, so they must be
+        above the slab); rows with a slab bin integrate the count and their slab bins' positions jointly
+        by n_qmc scrambled Sobol points.
 
         Arguments
         ------------------------------
@@ -449,7 +525,7 @@ class BandFlow:
         n_quad : int
         	Gauss-Legendre nodes. (Default: 32)
         n_qmc : int
-        	Sobol points for rows with zeros. (Default: QMC_POINTS)
+        	Sobol points for rows with slab bins. (Default: QMC_POINTS)
 
         Returns
         ------------------------------
@@ -462,20 +538,21 @@ class BandFlow:
             S_host = np.asarray(S, dtype=np.float64)
         except (TypeError, jax.errors.TracerArrayConversionError):
             S_host = None
-        zero_rows = None if S_host is None else np.any(S_host == 0, axis=-1)
+        t = self.transform
+        zero_rows = None if S_host is None else np.any(in_slab(S_host, float(t.floor), float(t.cutoff_frac)), axis=-1)
         if zero_rows is None or not zero_rows.any():
             return _log_prob_band(self.model, self.transform, self.context_transform, context, N,
                                   jnp.asarray(S, jnp.float64), n_quad)
         if float(self.transform.floor) <= 0:
-            raise ValueError("S_gw = 0 in band {}, which this emulator (floor 0, saved before Stage 3) can't "
+            raise ValueError("S_gw = 0 in band {}, which this emulator (floor 0, format v2) can't "
                              "represent".format(self.band.index))
         context = np.broadcast_to(np.asarray(context, dtype=np.float64), (S_host.shape[0], context.shape[1]))
         N = np.asarray(N, dtype=np.float64)
         out = np.empty(S_host.shape[0])
 
         def padded(rows):
-            '''(context, N, S) of the rows without zeros, padded with copies of the first to a power of 2, and the
-            row count: the split into rows with and without zeros varies, and each new length would compile anew.'''
+            '''(context, N, S) of the given rows, padded with copies of the first to a power of 2, and the row
+            count: the split into rows with and without slab bins varies, and each new length would compile anew.'''
             idx = np.flatnonzero(rows)
             idx = np.concatenate([idx, np.repeat(idx[:1], (1 << (idx.size - 1).bit_length()) - idx.size)])
             return jnp.asarray(context[idx]), jnp.asarray(N[idx]), jnp.asarray(S_host[idx]), int(rows.sum())
@@ -486,7 +563,7 @@ class BandFlow:
             out[pos] = np.asarray(_log_prob_band(self.model, self.transform, self.context_transform, c_p, N_p, S_p,
                                                  n_quad))[:n]
         pts = jnp.asarray(sobol_01(n_qmc, 1 + self.band.nf))
-        ## rows with zeros in fixed chunks of a power of 2 (one compile), points x rows within QMC_EVALS_PER_CALL
+        ## rows with slab bins in fixed chunks of a power of 2 (one compile), points x rows within QMC_EVALS_PER_CALL
         chunk = 1 << max(0, int(np.log2(max(QMC_EVALS_PER_CALL//n_qmc, 1))))
         idx = np.flatnonzero(zero_rows)
         vals = []
@@ -531,7 +608,7 @@ class BandFlow:
 
 
 def train_band_flow(flow, context, N, S, n_epochs=500, batch_size=4096, lr=1e-4, val_frac=0.1, seed=0, progress=True,
-                    draws=None, floor=NOISE_FLOOR):
+                    draws=None, floor=NOISE_FLOOR, cutoff_frac=CUTOFF_FRAC, slab_shape='uniform'):
     '''
 
     Fit flow's transforms and train it by maximum likelihood in the flow's space, re-dequantizing N
@@ -566,8 +643,13 @@ def train_band_flow(flow, context, N, S, n_epochs=500, batch_size=4096, lr=1e-4,
     draws : numpy.ndarray or None
     	(M,) hyperprior draw of each row; None treats rows with equal contexts as one draw. (Default: None)
     floor : float
-    	C of x = log10(S_gw + C); bins with S_gw = 0 are dequantized into the slab below log10 C, afresh
-    	each epoch (fixed for the validation set). 0 is the pre-Stage-3 log10 S_gw. (Default: NOISE_FLOOR)
+    	C of x = log10(S_gw + C); bins with S_gw <= S_cut are dequantized into the slab below
+    	x_top = log10(C + S_cut), afresh each epoch (fixed for the validation set). 0 is the v2 transform,
+    	log10 S_gw. (Default: NOISE_FLOOR)
+    cutoff_frac : float
+    	S_cut/C: 0 is the 'offset' mode (only S_gw = 0 in the slab), > 0 'offset-cutoff'. (Default: CUTOFF_FRAC)
+    slab_shape : str
+    	'uniform' or 'truncnorm' slab dequantization (flows.data.SLAB_SHAPES). (Default: 'uniform')
 
     Returns
     ------------------------------
@@ -578,13 +660,13 @@ def train_band_flow(flow, context, N, S, n_epochs=500, batch_size=4096, lr=1e-4,
     rng = np.random.default_rng(seed)
     val, trn = split_by_draw(context_draws(context) if draws is None else draws, val_frac, rng)
     n_val = val.size
-    flow.fit_transforms(context[trn], N[trn], S[trn], rng, floor=floor)
+    flow.fit_transforms(context[trn], N[trn], S[trn], rng, floor=floor, cutoff_frac=cutoff_frac, slab_shape=slab_shape)
     dt = flow.dtype
 
     c_all = context_forward(flow.context_transform, context).astype(dt)
     N_all, S_all = jnp.asarray(N, jnp.float64), jnp.asarray(S, jnp.float64)
-    ## slab positions for the zero bins (drawn only when there are zeros, so zero-free training is unchanged)
-    has_zero = bool(np.any(np.asarray(S) == 0))
+    ## slab coordinates for the slab bins (drawn only when there are any, so slab-free training is unchanged)
+    has_zero = bool(np.any(in_slab(np.asarray(S), floor, cutoff_frac)))
     slab_v = lambda n: jnp.asarray(rng.uniform(size=(n, flow.band.nf))) if has_zero else None
     ## fixed dequantization for the validation loss, so it is comparable across epochs
     y_val = band_forward(flow.transform, N_all[val] + jnp.asarray(rng.uniform(size=n_val)), S_all[val],
@@ -654,17 +736,30 @@ class BandedFlowEmulator:
 
     @property
     def floor(self):
-        '''C of x = log10(S_gw + C), shared by every band (0 for emulators saved before Stage 3).'''
+        '''C of x = log10(S_gw + C), shared by every band (0 for v2 emulators, x = log10 S_gw).'''
         floors = {float(f.transform.floor) for f in self.flows}
         if len(floors) != 1:
             raise ValueError("bands have different floors: {}".format(sorted(floors)))
         return floors.pop()
 
+    @property
+    def cutoff_frac(self):
+        '''S_cut/C, shared by every band: 0 for the 'offset' mode (and every save before v4).'''
+        fracs = {float(f.transform.cutoff_frac) for f in self.flows}
+        if len(fracs) != 1:
+            raise ValueError("bands have different cutoff fractions: {}".format(sorted(fracs)))
+        return fracs.pop()
+
+    @property
+    def zero_handling(self):
+        ''''offset' (only S_gw = 0 in the slab) or 'offset-cutoff' (S_gw <= cutoff_frac*C).'''
+        return 'offset-cutoff' if self.cutoff_frac > 0 else 'offset'
+
     def jax_log_prob(self, context, N_bands, S, n_quad=32):
         '''
         Sum over bands of log P(N_band, S_band | context), shape (M,), as a pure JAX function of
-        context (M, 8), N_bands (M, n_bands) and S (M, Nf') with S_gw > 0 in every bin: usable
-        inside jit / grad / vmap (log_prob handles zeros).
+        context (M, 8), N_bands (M, n_bands) and S (M, Nf') with S_gw > S_cut in every bin: usable
+        inside jit / grad / vmap (log_prob handles slab values).
         '''
         total = 0.0
         for j, f in enumerate(self.flows):
@@ -693,10 +788,10 @@ class BandedFlowEmulator:
     def log_prob(self, context, N_bands, S, n_quad=32, n_qmc=QMC_POINTS):
         '''
         As zuko_base.BandedFlowEmulator.log_prob, returning numpy: context (M, 8); N_bands (n_bands,)
-        or (M, n_bands); S (Nf',) or (M, Nf') on fbins[1:], >= 0 (rows with zeros as BandFlow.log_prob).
+        or (M, n_bands); S (Nf',) or (M, Nf') on fbins[1:], >= 0 (rows with slab values as BandFlow.log_prob).
         '''
         context, N_bands, S = self._broadcast(context, N_bands, S)
-        if not np.any(S == 0):
+        if not np.any(in_slab(S, self.floor, self.cutoff_frac)):
             return np.asarray(self.jax_log_prob(jnp.asarray(context), jnp.asarray(N_bands), jnp.asarray(S), n_quad))
         return sum(np.asarray(f.log_prob(context, N_bands[:, j], S[:, f.band.slice], n_quad=n_quad, n_qmc=n_qmc))
                    for j, f in enumerate(self.flows))
@@ -790,7 +885,9 @@ class BandedFlowEmulator:
         em = cls(bands, fbins, seed=meta['seed'], **meta['flow_kwargs'])
         data = np.load(os.path.join(directory, name))
         for j, f in enumerate(em.flows):
-            f.transform = BandTransform(**{k: jnp.asarray(v) for k, v in meta['transforms'][j].items()})
+            ## scalar fields as Python floats, as fit_band_transform
+            f.transform = BandTransform(**{k: jnp.asarray(v) if np.ndim(v) else float(v)
+                                           for k, v in meta['transforms'][j].items()})
             f.context_transform = ContextTransform(**{k: jnp.asarray(v) for k, v in meta['context_transforms'][j].items()})
             prefix = 'band{}/'.format(j)
             _set_params(f.model, {k[len(prefix):]: data[k] for k in data.files if k.startswith(prefix)}, directory)
@@ -826,8 +923,8 @@ def train_emulator(ts, bands=None, flow_kwargs=None, seed=0, **train_kwargs):
     '''
 
     Train a BandedFlowEmulator on a TrainingSet, one band at a time, on x = log10(S_gw + C) with
-    zero bins dequantized (train_band_flow's floor); each band's validation set holds out whole
-    hyperprior draws (TrainingSet.draw_index).
+    slab bins dequantized (train_band_flow's floor, cutoff_frac and slab_shape); each band's validation
+    set holds out whole hyperprior draws (TrainingSet.draw_index).
 
     Arguments
     ------------------------------
@@ -847,8 +944,8 @@ def train_emulator(ts, bands=None, flow_kwargs=None, seed=0, **train_kwargs):
     emulator : BandedFlowEmulator
     	The trained emulator (best-validation parameters).
     histories : list of dict
-    	Per-band train_band_flow histories, plus 'zero_fraction' (the fraction of the band's S_gw values
-    	that are 0).
+    	Per-band train_band_flow histories, plus 'slab_fraction' (the fraction of the band's S_gw values in
+    	the slab, S_gw <= S_cut), 'zero_fraction' (the fraction that are 0) and 'cutoff_frac'.
 
     '''
     bands = make_bands(ts.fs) if bands is None else bands
@@ -858,6 +955,9 @@ def train_emulator(ts, bands=None, flow_kwargs=None, seed=0, **train_kwargs):
     for f in progress_bar(em.flows, desc='bands', unit='band', enabled=train_kwargs.get('progress', True)):
         context, N, S = band_view(ts, f.band)
         h = train_band_flow(f, context, N, S, seed=seed, draws=draws, **train_kwargs)
+        t = f.transform
+        h['slab_fraction'] = float(np.mean(in_slab(np.asarray(S), float(t.floor), float(t.cutoff_frac))))
         h['zero_fraction'] = float(np.mean(np.asarray(S) == 0))
+        h['cutoff_frac'] = float(t.cutoff_frac)
         histories.append(h)
     return em, histories
