@@ -82,7 +82,8 @@ class ToyData:
     truth_S : numpy.ndarray
     	(Nf-1,) true foreground PSD S_gw on fbins[1:] [1/Hz].
     meta : dict
-    	Seed, drawn N_tot and conventions. (Default: {})
+    	Seed, drawn N_tot, conventions and n_bins_thresh, the nominal (thresholding) bin count heterodyned
+    	onto fbins (absent in older files: thresholded on fbins). (Default: {})
 
     Returns
     ------------------------------
@@ -133,12 +134,15 @@ class ToyData:
                    d['truth_theta'], d['truth_S'], json.loads(str(d['meta'])))
 
 
-def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e7, fbins=None, seed=150914, sigma=0.1):
+def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e7, fbins=None, seed=150914, sigma=0.1,
+                      n_bins_thresh=None):
     '''
 
     Simulate one galaxy with the JAX forward model (the training set's constants) and build the toy
     dataset: N_tot ~ Poisson(lambda_tot), the thresholded foreground and resolved counts, and the
-    resolved binaries' true parameters as the fixed state.
+    resolved binaries' true parameters as the fixed state. The galaxy is thresholded on n_bins_thresh
+    nominal bins and heterodyned onto fbins, as the training set: N_res summed, S_gw and S_n averaged over
+    each model bin's nominal bins, and theta_res collated by model bin. The draw doesn't depend on the grid.
 
     Arguments
     ------------------------------
@@ -154,6 +158,8 @@ def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e7, fbins=Non
     	Seed of N_tot and the galaxy draw. (Default: 150914)
     sigma : float
     	Natural-log width of the data likelihood (run_pelargir's --logsigma). (Default: 0.1)
+    n_bins_thresh : int or None
+    	Nominal (thresholding) bin count, a multiple of the model bin count; None thresholds on fbins. (Default: None)
 
     Returns
     ------------------------------
@@ -162,7 +168,9 @@ def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e7, fbins=Non
 
     '''
     fbins = fd.model_fbins() if fbins is None else np.asarray(fbins, dtype=np.float64)
-    consts, bounds = fd._forward_consts(fbins)
+    ## threshold on the nominal grid; everything below is heterodyned onto fbins
+    fbins_t, r = fd.thresh_fbins(fbins, n_bins_thresh)
+    consts, bounds = fd._forward_consts(fbins_t)
     edges, noise, rx, duration, duration_eff = consts
     k_N, k_gal = jax.random.split(jax.random.key(seed))
     N_tot = int(jax.random.poisson(k_N, lambda_tot))
@@ -175,17 +183,23 @@ def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e7, fbins=Non
     resolved = np.asarray(mask)[:N_tot]
     A, f = (np.asarray(x) for x in jp.amp_freq(jnp.asarray(draw[:, resolved])))
     ## bin-0 (below-band) resolved sources are not modelled by the flow, so they leave the state
-    in_band = np.digitize(f, edges) >= 1
-    nres_f = np.asarray(nres_f)[1:].astype(np.int64)
-    theta_res = draw[:, resolved][:, in_band].T
+    k_t = np.digitize(f, edges)
+    in_band = k_t >= 1
+    ## nominal bin k_t >= 1 lies in model bin (k_t - 1)//r + 1; collate theta_res by it (stable within a bin)
+    order = np.argsort((k_t[in_band] - 1)//r, kind='stable')
+    theta_res = draw[:, resolved][:, in_band].T[order]
+    nres_f = jp.heterodyne(np.asarray(nres_f), r, np)[1:].astype(np.int64)
     if theta_res.shape[0] != nres_f.sum():
         raise RuntimeError("resolved state has {} binaries but the modelled bins hold {}".format(
             theta_res.shape[0], nres_f.sum()))
-    S_true = np.asarray(fg)[1:]*duration_eff
+    ## summed nominal power over the model bin width (duration_eff/r) is the mean nominal PSD; S_n is averaged to match
+    S_true = jp.heterodyne(np.asarray(fg), r, np)[1:]*(duration_eff/r)
+    noise_m = jp.heterodyne(np.asarray(noise), r, np)[1:]/r
     truth = np.concatenate([theta[0], [rho_thresh, np.log10(lambda_tot)]])
     meta = dict(seed=seed, N_tot=N_tot, lambda_tot=lambda_tot, data="unperturbed S_gw + S_n (run_pelargir)",
-                sigma="natural-log width (run_pelargir)", duration=duration)
-    return ToyData(fbins, S_true + noise[1:], float(sigma), noise[1:].copy(), nres_f, theta_res, truth, S_true, meta)
+                sigma="natural-log width (run_pelargir)", duration=duration,
+                n_bins_thresh=fd.n_bins_thresh_of(fbins, n_bins_thresh))
+    return ToyData(fbins, S_true + noise_m, float(sigma), noise_m, nres_f, theta_res, truth, S_true, meta)
 
 
 # =============================================================================
@@ -445,6 +459,12 @@ class FlowPosterior:
             raise TypeError("FlowPosterior needs a flax emulator (flax_base.BandedFlowEmulator)")
         if not np.allclose(emulator.fbins, data.fbins, rtol=1e-12, atol=0):
             raise ValueError("the emulator and the data are on different frequency grids")
+        ## both must be heterodyned from the same nominal grid (None: thresholded on fbins itself)
+        n_em = fd.n_bins_thresh_of(emulator.fbins, getattr(emulator, 'n_bins_thresh', None))
+        n_data = fd.n_bins_thresh_of(data.fbins, data.meta.get('n_bins_thresh'))
+        if n_em != n_data:
+            raise ValueError("the emulator was trained on {} nominal bins but the data were thresholded on {}".format(
+                n_em, n_data))
         self.emulator, self.data = emulator, data
         ## C of y = log10(S_gw + C), shared by every band (0 for v2 emulators, y = log10 S_gw)
         self.floor = emulator.floor

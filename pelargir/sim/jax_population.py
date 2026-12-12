@@ -14,7 +14,9 @@ the results, do not depend on n_pad.
 
 forward_galaxies runs many galaxies (training sets) without padding them to n_pad: each galaxy is
 drawn in fixed-size chunks, pre-filtered per bin chunk by chunk, and only its survivors are sorted
-and thresholded; batch widths are sized to the GPU's memory.
+and thresholded; batch widths are sized to the GPU's memory. It thresholds on a nominal grid and can
+heterodyne each galaxy's per-bin results onto a coarser grid on device (heterodyne), so only the coarse
+arrays reach the host.
 """
 from collections import deque
 from functools import partial
@@ -446,15 +448,84 @@ def sample_galaxy_draw_chunked(key, g, theta, N, K=DRAW_CHUNK, bounds=None, out_
     return jt._from_jax(draw, cupy_module)
 
 
-@partial(jax.jit, static_argnames=('bounds', 'n_chunks', 'K', 'capacity'))
-def _forward_chunked(keys, thetas, Ns, rhos, cuts, edges, noisePSD, LISA_rx, duration, duration_eff,
-                     bounds, n_chunks, K, capacity=None):
+def heterodyne(x, r, xp=jnp):
     '''
-    Per-galaxy (Nres_f, fg_f, n_surv) for a batch: keys (B,), thetas (B, 6), Ns, rhos and pre-filter
-    cuts (B,). Each galaxy's binaries are drawn n_chunks chunks of K at a time; those failing the
-    per-bin cut add their power to D (foreground and confusion noise), the rest are compacted into
-    a survivor buffer of size capacity, which is sorted and thresholded. Results are only valid
-    when n_surv <= capacity. capacity None keeps every in-band binary (no pre-filter).
+
+    Heterodyne per-bin values onto a grid r times coarser: bin 0 (the below-band catch-all) is kept and
+    the modelled bins are summed in consecutive groups of r. Sums of per-bin power or counts; divide
+    power by the coarse bin width (r times the nominal one) for the coarse-bin mean PSD.
+
+    Arguments
+    ------------------------------
+    x : array
+    	(..., 1 + r*N_bins) per-bin values on the nominal grid, bin 0 first (numpy or JAX).
+    r : int
+    	Nominal bins per coarse bin; 1 returns x unchanged.
+    xp : module
+    	numpy or jax.numpy, matching x. (Default: jax.numpy)
+
+    Returns
+    ------------------------------
+    x_coarse : array
+    	(..., 1 + N_bins) bin 0 and the group sums.
+
+    '''
+    if r == 1:
+        return x
+    n = x.shape[-1] - 1
+    if n % r:
+        raise ValueError("{} modelled bins do not split into groups of {}".format(n, r))
+    groups = x[..., 1:].reshape(x.shape[:-1] + (n//r, r)).sum(axis=-1)
+    return xp.concatenate([x[..., :1], groups], axis=-1)
+
+
+@partial(jax.jit, static_argnames=('bounds', 'n_chunks', 'K', 'capacity', 'heterodyne_r'))
+def _forward_chunked(keys, thetas, Ns, rhos, cuts, edges, noisePSD, LISA_rx, duration, duration_eff,
+                     bounds, n_chunks, K, capacity=None, heterodyne_r=1):
+    '''
+
+    Per-galaxy (Nres_f, fg_f, n_surv) for a batch. Each galaxy's binaries are drawn n_chunks chunks of K
+    at a time; those failing the per-bin cut add their power to D (foreground and confusion noise), the
+    rest are compacted into a survivor buffer of size capacity, which is sorted and thresholded on the
+    nominal grid of edges. The per-bin results are then heterodyned onto a grid heterodyne_r times
+    coarser, so only the coarse arrays leave the kernel. Results are only valid when n_surv <= capacity.
+
+    Arguments
+    ------------------------------
+    keys : jax.Array
+    	(B,) per-galaxy PRNG keys.
+    thetas : jax.Array
+    	(B, 6) population hyperparameters, GalacticBinaryPrior.pop_params order.
+    Ns : jax.Array
+    	(B,) binaries per galaxy.
+    rhos : jax.Array
+    	(B,) SNR thresholds.
+    cuts : jax.Array
+    	(B,) per-bin pre-filter cuts.
+    edges, noisePSD, LISA_rx : jax.Array
+    	(Nf,) nominal-grid upper bin edges, noise PSD and LISA response.
+    duration, duration_eff : float
+    	As in SNR_Threshold (duration_eff = 1/nominal bin width).
+    bounds : tuple
+    	prior_bounds.
+    n_chunks : int
+    	Chunks drawn per galaxy.
+    K : int
+    	Binaries per chunk.
+    capacity : int or None
+    	Survivor-buffer size; None keeps every in-band binary (no pre-filter). (Default: None)
+    heterodyne_r : int
+    	Nominal bins per output bin; Nf - 1 must be a multiple of it. (Default: 1, no heterodyning)
+
+    Returns
+    ------------------------------
+    Nres_f : jax.Array
+    	(B, 1 + (Nf-1)/heterodyne_r) int resolved counts per output bin, bin 0 included.
+    fg_f : jax.Array
+    	(B, 1 + (Nf-1)/heterodyne_r) unresolved response-weighted power per output bin (a sum over its nominal bins).
+    n_surv : jax.Array
+    	(B,) survivors of the pre-filter.
+
     '''
     Nf = edges.shape[0]
     M = n_chunks*K if capacity is None else capacity
@@ -481,7 +552,8 @@ def _forward_chunked(keys, thetas, Ns, rhos, cuts, edges, noisePSD, LISA_rx, dur
         Nres_f, fg_f, _ = jt._threshold_core(k_s, a_s, jnp.arange(M, dtype=jnp.int32),
                                              None if capacity is None else D, noisePSD, duration, duration_eff,
                                              rho, M)
-        return Nres_f, fg_f, n
+        ## sums over each coarse bin's nominal bins: counts add, and summed power over the coarse width is the mean PSD
+        return heterodyne(Nres_f, heterodyne_r), heterodyne(fg_f, heterodyne_r), n
     return jax.vmap(one)(keys, thetas, Ns, rhos, cuts)
 
 
@@ -490,32 +562,70 @@ _executables = {}
 _executables_lock = threading.Lock()
 
 
-def _compile(args, bounds, n_chunks, K, capacity, device=None):
+def _compile(args, bounds, n_chunks, K, capacity, device=None, heterodyne_r=1):
     '''
-    _forward_chunked compiled ahead of time for args (its ten arguments, arrays on device or
-    jax.ShapeDtypeStruct specs of them), cached by shape and device; returns (executable, seconds
-    spent compiling, 0 if cached).
+
+    _forward_chunked compiled ahead of time for args, cached by shape, heterodyne factor and device.
+
+    Arguments
+    ------------------------------
+    args : tuple
+    	Its ten arguments, arrays on device or jax.ShapeDtypeStruct specs of them.
+    bounds, n_chunks, K, capacity : tuple, int, int, int or None
+    	Its static arguments.
+    device : jax.Device or None
+    	Device the arguments are placed on (part of the cache key). (Default: None)
+    heterodyne_r : int
+    	Nominal bins per output bin. (Default: 1)
+
+    Returns
+    ------------------------------
+    exe : jax.stages.Compiled
+    	The compiled executable.
+    seconds : float
+    	Seconds spent compiling (0 if cached).
+
     '''
-    shape = (str(device), bounds, n_chunks, K, capacity) + tuple((np.shape(a), str(getattr(a, 'dtype', type(a))))
-                                                                 for a in args)
+    shape = (str(device), bounds, n_chunks, K, capacity, heterodyne_r) + tuple(
+        (np.shape(a), str(getattr(a, 'dtype', type(a)))) for a in args)
     with _executables_lock:
         exe = _executables.get(shape)
     seconds = 0.0
     if exe is None:
         t = time.time()
-        exe = _forward_chunked.lower(*args, bounds=bounds, n_chunks=n_chunks, K=K, capacity=capacity).compile()
+        exe = _forward_chunked.lower(*args, bounds=bounds, n_chunks=n_chunks, K=K, capacity=capacity,
+                                     heterodyne_r=heterodyne_r).compile()
         seconds = time.time() - t
         with _executables_lock:
             _executables[shape] = exe
     return exe, seconds
 
 
-def _launch(args, bounds, n_chunks, K, capacity, device=None):
+def _launch(args, bounds, n_chunks, K, capacity, device=None, heterodyne_r=1):
     '''
-    _forward_chunked on args (its ten array arguments, placed on device), compiled on a shape's first
-    use on that device, so the compile is timed on its own; returns (outputs, seconds spent compiling).
+
+    _forward_chunked on args, compiled on a shape's first use on that device, so the compile is timed on its own.
+
+    Arguments
+    ------------------------------
+    args : tuple
+    	Its ten array arguments, placed on device.
+    bounds, n_chunks, K, capacity : tuple, int, int, int or None
+    	Its static arguments.
+    device : jax.Device or None
+    	Device the arguments are on. (Default: None)
+    heterodyne_r : int
+    	Nominal bins per output bin. (Default: 1)
+
+    Returns
+    ------------------------------
+    outputs : tuple
+    	_forward_chunked's (Nres_f, fg_f, n_surv).
+    seconds : float
+    	Seconds spent compiling (0 if cached).
+
     '''
-    exe, seconds = _compile(args, bounds, n_chunks, K, capacity, device)
+    exe, seconds = _compile(args, bounds, n_chunks, K, capacity, device, heterodyne_r)
     return exe(*args), seconds
 
 
@@ -530,14 +640,44 @@ def compiled_bytes(exe):
     return int(m.temp_size_in_bytes + m.argument_size_in_bytes + m.output_size_in_bytes)
 
 
-def fit_widths(widths, capacity_frac, key, consts, bounds, budget, device, K=DRAW_CHUNK, progress=None):
+def fit_widths(widths, capacity_frac, key, consts, bounds, budget, device, K=DRAW_CHUNK, progress=None,
+               heterodyne_r=1):
     '''
-    widths ({n_chunks: galaxies per batch}) shrunk until each bucket's _forward_chunked, compiled for
-    device, needs at most budget bytes by XLA's memory analysis (memory is linear in the width).
-    The compiled executables are cached for the run. Returns (widths, [per-bucket records]).
 
-    consts : the five forward-model constants (three arrays on device and two floats).
-    progress : a _Progress; the compiles are recorded as serial (the devices are idle).
+    Batch widths shrunk until each bucket's _forward_chunked, compiled for device, needs at most budget
+    bytes by XLA's memory analysis (memory is linear in the width). The compiled executables are cached
+    for the run.
+
+    Arguments
+    ------------------------------
+    widths : dict
+    	{n_chunks: galaxies per batch}, the first guess.
+    capacity_frac : float or None
+    	The tier's survivor-capacity fraction.
+    key : jax.Array
+    	The run's PRNG key (for the key shapes).
+    consts : list
+    	The five forward-model constants (three nominal-grid arrays on device and two floats).
+    bounds : tuple
+    	prior_bounds.
+    budget : int
+    	Device bytes a batch may use.
+    device : jax.Device
+    	Device to compile for.
+    K : int
+    	Binaries per drawn chunk. (Default: DRAW_CHUNK)
+    progress : _Progress or None
+    	Records the compiles as serial (the devices are idle). (Default: None)
+    heterodyne_r : int
+    	Nominal bins per output bin. (Default: 1)
+
+    Returns
+    ------------------------------
+    widths : dict
+    	{n_chunks: galaxies per batch} that fit the budget.
+    records : list of dict
+    	Per-bucket first guess, width, compiled bytes and budget.
+
     '''
     spec = lambda shape, dtype: jax.ShapeDtypeStruct(shape, dtype, sharding=jax.sharding.SingleDeviceSharding(device))
     f64 = jnp.float64
@@ -549,7 +689,7 @@ def fit_widths(widths, capacity_frac, key, consts, bounds, budget, device, K=DRA
             keys = jax.eval_shape(_fold_keys, key, jax.ShapeDtypeStruct((W,), jnp.int64))
             args = (spec(keys.shape, keys.dtype), spec((W, 6), f64), spec((W,), jnp.int64), spec((W,), f64),
                     spec((W,), f64), *consts)
-            exe, seconds = _compile(args, bounds, nc, K, capacity, device)
+            exe, seconds = _compile(args, bounds, nc, K, capacity, device, heterodyne_r)
             if seconds and progress is not None:
                 progress.compiled(seconds, serial=True)
             need = compiled_bytes(exe)
@@ -637,8 +777,9 @@ class GalaxyState:
 
 def forward_galaxies(key, idx, thetas, Ns, rhos, consts, bounds, widths=None, prefilter_snr=1.0,
                      capacity_fracs=CAPACITY_FRACS, max_binaries_per_batch=None, state=None, progress=False,
-                     K=DRAW_CHUNK, devices=None):
+                     K=DRAW_CHUNK, devices=None, heterodyne_r=1):
     '''
+
     Draw and threshold many galaxies at a few fixed shapes, with _forward_chunked, on one or more
     devices. Galaxies are grouped by chunk-count bucket (largest first) into batches of
     widths[n_chunks], so each (n_chunks, width, capacity) compiles once per device. One worker
@@ -646,36 +787,59 @@ def forward_galaxies(key, idx, thetas, Ns, rhos, consts, bounds, widths=None, pr
     whatever the allocator. Tier t pre-filters into a survivor buffer of
     tier_capacity(capacity_fracs[t], n_chunks*K); galaxies whose survivors overflow it move on to
     tier t + 1. Where the devices' free memory is known, every bucket's width (however chosen) is
-    narrowed by fit_widths until its compiled kernel fits device_budget. Results don't depend on
-    batching, padding, tier or device.
+    narrowed by fit_widths until its compiled kernel fits device_budget. Thresholding runs on the
+    nominal grid of consts and each galaxy's per-bin results are heterodyned on device onto a grid
+    heterodyne_r times coarser. Results don't depend on batching, padding, tier or device.
 
     Arguments
-    -----------
-    key : PRNG key; galaxy i's key is fold_in(key, idx[i]), and its chunk c of K binaries is drawn
-        from fold_in(that, c).
-    idx (int array) : Per-galaxy key index, shape (G,).
-    thetas (array) : Hyperparameters, (G, 6), GalacticBinaryPrior.pop_params order.
-    Ns, rhos (array) : Binaries per galaxy and SNR thresholds, (G,).
-    consts (tuple) : (edges, noisePSD, LISA_rx, duration, duration_eff), as in jax_forward_model.
-    bounds (tuple) : prior_bounds.
-    widths (dict) : {n_chunks: galaxies per batch} for tier 0. Default batch_widths of the galaxies to run.
-    prefilter_snr (float) : Per-bin pre-filter cut, at most every rho; None disables it.
-    capacity_fracs (tuple) : Survivor-buffer tiers as fractions of the drawn size, ending with None.
-    max_binaries_per_batch (float) : Drawn binaries per batch for the default widths (still capped by
-        fit_widths); None sizes batches to the smallest device's free memory.
-    state : A GalaxyState (default: a new one), or anything with its arrays and commit, e.g. one
-        on disk. Galaxies with next_tier == DONE are skipped, and every finished batch is committed,
-        so a state from an interrupted call resumes it (on any devices).
-    progress (bool) : Show a bar per tier (binaries done, with an ETA that includes the compiles still to
-        run, updated as each device's batches return), and log each finished bucket at DEBUG.
-    K (int) : Binaries per drawn chunk.
-    devices : Devices to run on (see resolve_devices): None for all local devices, a count, or a list.
+    ------------------------------
+    key : jax.Array
+    	PRNG key; galaxy i's key is fold_in(key, idx[i]), and its chunk c of K binaries is drawn from fold_in(that, c).
+    idx : numpy.ndarray
+    	(G,) int per-galaxy key index.
+    thetas : numpy.ndarray
+    	(G, 6) hyperparameters, GalacticBinaryPrior.pop_params order.
+    Ns : numpy.ndarray
+    	(G,) binaries per galaxy.
+    rhos : numpy.ndarray or float
+    	(G,) SNR thresholds (or one for all).
+    consts : tuple
+    	(edges, noisePSD, LISA_rx, duration, duration_eff) on the nominal grid, as in jax_forward_model.
+    bounds : tuple
+    	prior_bounds.
+    widths : dict or None
+    	{n_chunks: galaxies per batch} for tier 0; None uses batch_widths of the galaxies to run. (Default: None)
+    prefilter_snr : float or None
+    	Per-bin pre-filter cut, at most every rho; None disables it. (Default: 1.0)
+    capacity_fracs : tuple
+    	Survivor-buffer tiers as fractions of the drawn size, ending with None. (Default: CAPACITY_FRACS)
+    max_binaries_per_batch : float or None
+    	Drawn binaries per batch for the default widths (still capped by fit_widths); None sizes batches to the
+    	smallest device's free memory. (Default: None)
+    state : GalaxyState or None
+    	Results so far (or anything with its arrays and commit, e.g. one on disk), on the output grid. Galaxies
+    	with next_tier == DONE are skipped, and every finished batch is committed, so a state from an
+    	interrupted call resumes it (on any devices). None starts a new GalaxyState. (Default: None)
+    progress : bool
+    	Show a bar per tier (binaries done, with an ETA that includes the compiles still to run, updated as each
+    	device's batches return), and log each finished bucket at DEBUG. (Default: False)
+    K : int
+    	Binaries per drawn chunk. (Default: DRAW_CHUNK)
+    devices : None, int or list
+    	Devices to run on (see resolve_devices): None for all local devices, a count, or a list. (Default: None)
+    heterodyne_r : int
+    	Nominal bins per output bin; the nominal modelled bin count must be a multiple of it. (Default: 1)
 
     Returns
-    -----------
-    nres_f (G, Nf) int and fg (G, Nf) per galaxy (the state's arrays), bin 0 included, and a dict
-    with the tier-0 widths, the width checks (fit_widths records), devices and batches per device,
-    compile count, galaxies simulated and already done, overflow reruns, per-bucket timings and seconds.
+    ------------------------------
+    nres_f : numpy.ndarray
+    	(G, 1 + N_bins) int resolved counts per output bin, bin 0 included (the state's array).
+    fg : numpy.ndarray
+    	(G, 1 + N_bins) unresolved response-weighted power summed over each output bin's nominal bins (the state's array).
+    info : dict
+    	Tier-0 widths, width checks (fit_widths records), devices and batches per device, compile count,
+    	galaxies simulated and already done, overflow reruns, per-bucket timings and seconds.
+
     '''
     t0 = time.time()
     idx = np.asarray(idx, dtype=np.int64)
@@ -696,7 +860,12 @@ def forward_galaxies(key, idx, thetas, Ns, rhos, consts, bounds, widths=None, pr
     c_dev = {d: [jax.device_put(c_, d) for c_ in c_host] for d in devices}
     scalars = (float(duration), float(duration_eff))
     cut = 0.0 if prefilter_snr is None else float(prefilter_snr)
-    Nf = c_host[0].shape[0]
+    heterodyne_r = int(heterodyne_r)
+    if (c_host[0].shape[0] - 1) % heterodyne_r:
+        raise ValueError("{} nominal modelled bins do not split into groups of {}".format(c_host[0].shape[0] - 1,
+                                                                                           heterodyne_r))
+    ## output grid: bin 0 plus the heterodyned modelled bins
+    Nf = 1 + (c_host[0].shape[0] - 1)//heterodyne_r
     state = GalaxyState(G, Nf) if state is None else state
     n_chunks_g = chunk_buckets(Ns, K)
     n_compiled = len(_executables)
@@ -726,7 +895,8 @@ def forward_galaxies(key, idx, thetas, Ns, rhos, consts, bounds, widths=None, pr
         put = lambda x: jax.device_put(x, dev)
         args = (_fold_keys(put(key), put(idx[r])), put(thetas[r]), put(N_b), put(rhos[r]), put(np.full(W, cut)),
                 *c_dev[dev], *scalars)
-        out, t_compile = _launch(args, bounds=bounds, n_chunks=nc, K=K, capacity=capacity, device=dev)
+        out, t_compile = _launch(args, bounds=bounds, n_chunks=nc, K=K, capacity=capacity, device=dev,
+                                 heterodyne_r=heterodyne_r)
         return tuple(np.asarray(o)[:rows.size] for o in out), t_compile
 
     for tier in range(len(capacity_fracs)):
@@ -741,7 +911,7 @@ def forward_galaxies(key, idx, thetas, Ns, rhos, consts, bounds, widths=None, pr
         if budget is not None:
             t_fit = time.time()
             w, checks = fit_widths(w, capacity_fracs[tier], key, c_dev[devices[0]] + list(scalars), bounds, budget,
-                                   devices[0], K, prog)
+                                   devices[0], K, prog, heterodyne_r)
             info['width_checks'] += [dict(c, tier=tier) for c in checks]
             precompiled = {(c['n_chunks'], c['width']) for c in checks}
             logger.info("tier %d: checked %d batch shapes against a budget of %.1f GiB in %.1f s; %d narrowed",

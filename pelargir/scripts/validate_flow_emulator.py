@@ -135,6 +135,7 @@ def main(args):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from pelargir.flows import data as flow_data
+    from pelargir.sim import jax_population as jp
     from pelargir.utils import lisa_noise_psd, set_style
     set_style()
 
@@ -142,9 +143,13 @@ def main(args):
     with timed(logger, f"loading the emulator from {args.emulator} ({args.weights} weights)"):
         em = flow_data.load_emulator(args.emulator, device=args.device, weights=args.weights)
     contexts = np.array([list(L) + [rho, np.log10(lam)] for L, rho, lam in POINTS])
+    ## the simulator thresholds on the emulator's nominal grid and heterodynes onto its bins, as its training set
+    n_bins_thresh = getattr(em, 'n_bins_thresh', None)
     nres_f, psd, _ = flow_data.simulate(jax.random.key(args.seed), contexts, args.n_sim, em.fbins,
-                                        progress=not args.quiet)
-    noise = lisa_noise_psd(em.fs, cpu=True)
+                                        progress=not args.quiet, n_bins_thresh=n_bins_thresh)
+    ## the noise drawn under the spectra: the model-bin mean of the nominal noise, as the toy data's S_n
+    fbins_t, r = flow_data.thresh_fbins(em.fbins, n_bins_thresh)
+    noise = jp.heterodyne(lisa_noise_psd(fbins_t, cpu=True), r, np)[1:]/r
     ## C of the flows' variable x = log10(S_gw + C)
     floor, cutoff_frac = float(em.floor), float(em.cutoff_frac)
     logger.info("emulator: %d bands on %d bins up to %.3g Hz, floor C = %.4g, zero handling %s (S_cut = %g C)",

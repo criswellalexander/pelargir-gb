@@ -714,14 +714,35 @@ def train_band_flow(flow, context, N, S, n_epochs=500, batch_size=4096, lr=1e-4,
 
 class BandedFlowEmulator:
     '''
+
     One BandFlow per band; the population-conditional density of (N_res per band, S_gw per bin)
     is the product over bands. Same interface as zuko_base.BandedFlowEmulator, plus jax_log_prob
     (S_gw > 0) and jax_log_prob_x (in x = log10(S_gw + C), the inference latent).
+
+    Arguments
+    ------------------------------
+    bands : list of flows.data.FrequencyBand
+    	Bands on fbins[1:].
+    fbins : numpy.ndarray
+    	(N_bins + 1,) model bin centres.
+    seed : int
+    	Seed of the flows' initial parameters (band j uses seed + j). (Default: 0)
+    n_bins_thresh : int or None
+    	Nominal (thresholding) bin count of the training set, heterodyned onto fbins; None for a set
+    	thresholded on fbins itself (and emulators saved before heterodyning). (Default: None)
+    **flow_kwargs
+    	BandFlow arguments (architecture).
+
+    Returns
+    ------------------------------
+    None
+
     '''
 
-    def __init__(self, bands, fbins, seed=0, **flow_kwargs):
+    def __init__(self, bands, fbins, seed=0, n_bins_thresh=None, **flow_kwargs):
         self.bands = bands
         self.fbins = np.asarray(fbins)
+        self.n_bins_thresh = None if n_bins_thresh is None else int(n_bins_thresh)
         self.flow_kwargs = flow_kwargs
         self.seed = seed
         self.flows = [BandFlow(b, seed=seed + j, **flow_kwargs) for j, b in enumerate(bands)]
@@ -835,7 +856,7 @@ class BandedFlowEmulator:
 
         '''
         os.makedirs(directory, exist_ok=True)
-        meta = dict(flow_base='flax', format=_FORMAT, fbins=self.fbins.tolist(),
+        meta = dict(flow_base='flax', format=_FORMAT, fbins=self.fbins.tolist(), n_bins_thresh=self.n_bins_thresh,
                     bands=[b.to_dict() for b in self.bands], flow_kwargs=self.flows[0].arch(), seed=self.seed,
                     context_names=CONTEXT_NAMES,
                     transforms=[{k: np.asarray(v).tolist() for k, v in f.transform._asdict().items()}
@@ -882,7 +903,7 @@ class BandedFlowEmulator:
         fbins = np.asarray(meta['fbins'])
         bands = [FrequencyBand(b['index'], b['start'], b['stop'], fbins[1:][b['start']:b['stop']])
                  for b in meta['bands']]
-        em = cls(bands, fbins, seed=meta['seed'], **meta['flow_kwargs'])
+        em = cls(bands, fbins, seed=meta['seed'], n_bins_thresh=meta.get('n_bins_thresh'), **meta['flow_kwargs'])
         data = np.load(os.path.join(directory, name))
         for j, f in enumerate(em.flows):
             ## scalar fields as Python floats, as fit_band_transform
@@ -949,7 +970,8 @@ def train_emulator(ts, bands=None, flow_kwargs=None, seed=0, **train_kwargs):
 
     '''
     bands = make_bands(ts.fs) if bands is None else bands
-    em = BandedFlowEmulator(bands, ts.fbins, seed=seed, **(flow_kwargs or {}))
+    em = BandedFlowEmulator(bands, ts.fbins, seed=seed, n_bins_thresh=ts.meta.get('n_bins_thresh'),
+                            **(flow_kwargs or {}))
     draws = ts.draw_index
     histories = []
     for f in progress_bar(em.flows, desc='bands', unit='band', enabled=train_kwargs.get('progress', True)):

@@ -54,6 +54,42 @@ def test_toy_data_is_consistent_reproducible_and_round_trips(toy, tmp_path):
     assert loaded.sigma == toy.sigma and loaded.meta == toy.meta
 
 
+def test_heterodyned_toy_data_is_the_nominal_galaxy_summed_averaged_and_collated():
+    r = 5
+    fine = fd.thresh_fbins(FBINS, 5*(FBINS.size - 1))[0]
+    nom = fi.simulate_toy_data(fi.FIDUCIAL, 7.0, LAMBDA, fine, seed=3)
+    het = fi.simulate_toy_data(fi.FIDUCIAL, 7.0, LAMBDA, FBINS, seed=3, n_bins_thresh=fine.size - 1)
+    n = FBINS.size - 1
+    assert het.meta['n_bins_thresh'] == 5*n and nom.meta['n_bins_thresh'] == 5*n
+    assert het.meta['N_tot'] == nom.meta['N_tot'] and het.nres_f.sum() > 0
+    ## N_res summed, S_gw and S_n averaged over each model bin's nominal bins
+    assert_array_equal(het.nres_f, nom.nres_f.reshape(n, r).sum(axis=-1))
+    assert_allclose(het.truth_S, nom.truth_S.reshape(n, r).mean(axis=-1), rtol=1e-12, atol=0)
+    assert_allclose(het.noise_psd, nom.noise_psd.reshape(n, r).mean(axis=-1), rtol=1e-12, atol=0)
+    assert_allclose(het.data_psd, het.truth_S + het.noise_psd, rtol=1e-15)
+    ## the same resolved binaries, collated by model bin: nres_f[j] consecutive rows per bin j
+    assert_array_equal(np.sort(het.theta_res, axis=0), np.sort(nom.theta_res, axis=0))
+    consts, _ = fd._forward_consts(FBINS)
+    f = np.asarray(fi.jp.amp_freq(jnp.asarray(het.theta_res.T))[1])
+    k = np.digitize(f, consts[0])
+    assert np.all(np.diff(k) >= 0)
+    assert_array_equal(np.bincount(k - 1, minlength=n), het.nres_f)
+
+
+def test_posterior_needs_the_emulators_nominal_grid(toy, post):
+    het = fi.ToyData(toy.fbins, toy.data_psd, toy.sigma, toy.noise_psd, toy.nres_f, toy.theta_res, toy.truth_theta,
+                     toy.truth_S, dict(toy.meta, n_bins_thresh=5*(FBINS.size - 1)))
+    with pytest.raises(ValueError, match="nominal bins"):
+        fi.FlowPosterior(post.emulator, het)
+    ## an emulator saved before heterodyning (None) matches unheterodyned data
+    assert post.emulator.n_bins_thresh is None and toy.meta['n_bins_thresh'] == FBINS.size - 1
+    post.emulator.n_bins_thresh = 5*(FBINS.size - 1)
+    try:
+        fi.FlowPosterior(post.emulator, het)
+    finally:
+        post.emulator.n_bins_thresh = None
+
+
 # =============================================================================
 # Terms against references
 # =============================================================================

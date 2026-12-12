@@ -1,14 +1,17 @@
 """
 Generates a flows.data.TrainingSet from the JAX forward model: n_draws hyperprior draws (flows.data.HYPERPRIOR,
-including rho_thresh and lambda_tot) x n_real realizations each, with per-bin N_res and S_gw on the
-model grid below fmax (default 10 mHz, where the noise reaches its floor: 495 bins, 99 bands of 5; bins with
-S_gw = 0 are kept, the flows model log10(S_gw + C)). Runs on the jax backend; batches are sized to the GPU's free memory unless
+including rho_thresh and lambda_tot) x n_real realizations each, with per-bin N_res and S_gw on n_bins model
+bins on [fmin, fmax] (default 495 bins up to 10 mHz, where the noise reaches its floor: 99 bands of 5; bins with
+S_gw = 0 are kept, the flows model log10(S_gw + C)). Each galaxy is thresholded on n_bins_thresh nominal bins
+(a multiple of n_bins; default n_bins) and heterodyned on the GPU onto the model bins: N_res summed and S_gw
+averaged over each model bin's nominal bins. Runs on the jax backend; batches are sized to the GPU's free memory unless
 --max_binaries_per_batch is given. Set JAX_COMPILATION_CACHE_DIR to reuse compiled kernels across runs.
 
 Usage (with pelargir installed; or run this file with python)
 -----
     pelargir-make-flow-set out.npz [--n_draws 3200] [--n_real 5] [--fmin 1e-4] [--fmax 1e-2]
-                                     [--fbin 2e-5] [--seed 1] [--max_binaries_per_batch N] [--chunk_dir chunks/]
+                                     [--n_bins 495] [--n_bins_thresh N] [--seed 1] [--max_binaries_per_batch N]
+                                     [--chunk_dir chunks/]
                                      [--n_devices N]
 """
 import os
@@ -29,10 +32,13 @@ def main(args):
     backend.set_backend('jax')
     from pelargir.flows import data as flow_data
 
-    fbins = flow_data.model_fbins(args.fmin, args.fmax, args.fbin)
-    logger.info("%d modelled bins on [%.3g, %.3g] Hz; %d draws x %d realizations", fbins.size - 1, fbins[1], fbins[-1],
-                args.n_draws, args.n_real)
+    fbins = flow_data.count_fbins(args.fmin, args.fmax, args.n_bins)
+    n_bins_thresh = flow_data.n_bins_thresh_of(fbins, args.n_bins_thresh)
+    logger.info("%d modelled bins on [%.3g, %.3g] Hz, thresholded on %d nominal bins (%d per model bin); "
+                "%d draws x %d realizations", fbins.size - 1, args.fmin, args.fmax, n_bins_thresh,
+                n_bins_thresh//(fbins.size - 1), args.n_draws, args.n_real)
     ts = flow_data.draw_training_set(args.n_draws, args.n_real, fbins, args.seed, prefilter_snr=args.prefilter_snr,
+                                     n_bins_thresh=n_bins_thresh,
                                      max_binaries_per_batch=args.max_binaries_per_batch, chunk_dir=args.chunk_dir,
                                      devices=args.n_devices, progress=not args.quiet)
     ## written atomically: a job killed mid-save must not leave a file the next stage would trust
@@ -53,9 +59,12 @@ def cli(argv=None):
     parser.add_argument('--n_draws', type=int, default=3200)
     parser.add_argument('--n_real', type=int, default=5)
     parser.add_argument('--fmin', type=float, default=1e-4)
-    parser.add_argument('--fmax', type=float, default=1e-2,
-                        help="Top of the modelled band [Hz]. Default 10 mHz (495 bins of 2e-5 Hz).")
-    parser.add_argument('--fbin', type=float, default=2e-5)
+    parser.add_argument('--fmax', type=float, default=1e-2, help="Top of the modelled band [Hz]. Default 10 mHz.")
+    parser.add_argument('--n_bins', type=int, default=495,
+                        help="Model (heterodyned) bins on [fmin, fmax]. Default 495 (2e-5 Hz bins up to 10 mHz).")
+    parser.add_argument('--n_bins_thresh', type=int, default=None,
+                        help="Nominal bins the thresholding runs on, a multiple of n_bins. Default: n_bins (no "
+                             "heterodyning).")
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--prefilter_snr', type=float, default=1.0)
     parser.add_argument('--chunk_dir', type=str, default=None,

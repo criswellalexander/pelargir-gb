@@ -59,8 +59,10 @@ OUTDIR=${OUTDIR:-$PWD/flow_emulator_run}
 N_DRAWS=${N_DRAWS:-500000}     ## hyperprior draws
 N_REAL=${N_REAL:-10}            ## realizations per draw
 FMIN=${FMIN:-1e-4}
-FMAX=${FMAX:-1e-2}               ## 10 mHz, the noise floor: 495 bins, 99 bands of 5 (the flows keep S_gw = 0 bins)
-FBIN=${FBIN:-2e-5}
+FMAX=${FMAX:-1e-2}               ## 10 mHz, the noise floor
+N_BINS=${N_BINS:-495}            ## model (heterodyned) bins on [FMIN, FMAX]: 2e-5 Hz, 99 bands of 5 (S_gw = 0 bins kept)
+## nominal bins the thresholding runs on, a multiple of N_BINS (heterodyned onto N_BINS on the GPU); empty: N_BINS
+N_BINS_THRESH=${N_BINS_THRESH:-}
 SEED=${SEED:-1}
 ## drawn binaries (galaxies x chunks x DRAW_CHUNK) per jitted batch; empty fills 80% of the free memory
 MAX_BINARIES=${MAX_BINARIES:-}
@@ -104,7 +106,7 @@ stamp() { echo "[$(date '+%F %T')] $*"; }
 ## ---- provenance ----
 {
     echo "job ${SLURM_JOB_ID:-local} on $(hostname), $(date)"
-    for v in OUTDIR N_DRAWS N_REAL FMIN FMAX FBIN SEED MAX_BINARIES N_GPUS BINS_PER_BAND FLOW_BASE FLOW_DTYPE N_EPOCHS BATCH_SIZE LR \
+    for v in OUTDIR N_DRAWS N_REAL FMIN FMAX N_BINS N_BINS_THRESH SEED MAX_BINARIES N_GPUS BINS_PER_BAND FLOW_BASE FLOW_DTYPE N_EPOCHS BATCH_SIZE LR \
              FLOW_LAYERS HIDDEN_SIZE MLP_LAYERS ZERO_HANDLING CUTOFF_FRAC SLAB_SHAPE \
              N_SIM N_FLOW SMOKE XLA_PYTHON_CLIENT_ALLOCATOR JAX_COMPILATION_CACHE_DIR; do echo "$v=${!v}"; done
 } > "$PROV/config.txt"
@@ -125,7 +127,8 @@ if [ -f "$OUTDIR/train.npz" ]; then
 else
     stamp "generating $N_DRAWS x $N_REAL galaxies"
     "$PYTHON" -m pelargir.scripts.make_flow_training_set "$OUTDIR/train.npz" --chunk_dir "$OUTDIR/chunks" \
-        --n_draws "$N_DRAWS" --n_real "$N_REAL" --fmin "$FMIN" --fmax "$FMAX" --fbin "$FBIN" --seed "$SEED" \
+        --n_draws "$N_DRAWS" --n_real "$N_REAL" --fmin "$FMIN" --fmax "$FMAX" --n_bins "$N_BINS" --seed "$SEED" \
+        ${N_BINS_THRESH:+--n_bins_thresh "$N_BINS_THRESH"} \
         ${MAX_BINARIES:+--max_binaries_per_batch "$MAX_BINARIES"} ${N_GPUS:+--n_devices "$N_GPUS"} \
         2>&1 | tee -a "$OUTDIR/logs/make.log"
 fi

@@ -1,8 +1,10 @@
 """
 Torch-free data layer of the flow emulators (flows/zuko_base.py: zuko; flows/flax_base.py: flax): hyperpriors,
 frequency grids and bands, training sets from the JAX forward model, and helpers shared by both
-flow bases. With Poisson N_tot and per-bin thresholding, disjoint bins are independent given the
-context, so an emulator's joint density is the product of per-band densities.
+flow bases. Training sets can be thresholded on a fine nominal grid of n_bins_thresh bins and heterodyned
+onto the coarser model grid (N_res summed, S_gw averaged over each model bin's nominal bins). With
+Poisson N_tot and per-bin thresholding, disjoint bins (and so model bins made of disjoint nominal bins)
+are independent given the context, so an emulator's joint density is the product of per-band densities.
 
 The flows model x = log10(S_gw + C) per bin, C = NOISE_FLOOR a flat spectrum at the
 LISA noise minimum, so bins with S_gw = 0 (every binary resolved, or none) are representable. There are two
@@ -85,6 +87,87 @@ def sample_context(rng, n):
 def model_fbins(fmin=DEFAULT_FMIN, fmax=DEFAULT_FMAX, fbin=DEFAULT_FBIN):
     '''Model bin centres as in run_pelargir; bin 0 is the below-band catch-all, so fbins[1:] is modelled.'''
     return np.arange(fmin - fbin/2, fmax + fbin/2, fbin)
+
+
+def count_fbins(fmin, fmax, n_bins):
+    '''
+
+    Model bin centres for n_bins uniform bins on [fmin, fmax], plus bin 0, the below-band catch-all
+    (upper edge fmin), as model_fbins but with an exact bin count.
+
+    Arguments
+    ------------------------------
+    fmin : float
+    	Lower edge of the modelled band [Hz].
+    fmax : float
+    	Upper edge of the modelled band [Hz].
+    n_bins : int
+    	Number of modelled bins.
+
+    Returns
+    ------------------------------
+    fbins : numpy.ndarray
+    	(n_bins + 1,) bin centres [Hz]; fbins[1:] is modelled.
+
+    '''
+    n_bins = int(n_bins)
+    if n_bins < 1:
+        raise ValueError("n_bins must be at least 1, not {}".format(n_bins))
+    return fmin + (fmax - fmin)/n_bins*(np.arange(n_bins + 1) - 0.5)
+
+
+def thresh_fbins(fbins, n_bins_thresh=None):
+    '''
+
+    The nominal (thresholding) grid behind a heterodyned model grid: n_bins_thresh uniform bins on the
+    same modelled span as fbins[1:], so each model bin is exactly r consecutive nominal bins.
+
+    Arguments
+    ------------------------------
+    fbins : numpy.ndarray
+    	(N_bins + 1,) model (heterodyned) bin centres; bin 0 is the below-band catch-all.
+    n_bins_thresh : int or None
+    	Nominal bin count, a whole multiple of N_bins; None for no heterodyning. (Default: None)
+
+    Returns
+    ------------------------------
+    fbins_thresh : numpy.ndarray
+    	(n_bins_thresh + 1,) nominal bin centres (fbins itself when r = 1).
+    r : int
+    	Nominal bins per model bin, n_bins_thresh/N_bins.
+
+    '''
+    fbins = np.asarray(fbins, dtype=np.float64)
+    n_bins = fbins.size - 1
+    if n_bins_thresh is None or int(n_bins_thresh) == n_bins:
+        return fbins, 1
+    n_bins_thresh = int(n_bins_thresh)
+    if n_bins_thresh % n_bins:
+        raise ValueError("n_bins_thresh ({}) must be a whole multiple of the {} model bins".format(n_bins_thresh,
+                                                                                                    n_bins))
+    fbin = fbins[1] - fbins[0]
+    return count_fbins(fbins[1] - fbin/2, fbins[-1] + fbin/2, n_bins_thresh), n_bins_thresh//n_bins
+
+
+def n_bins_thresh_of(fbins, n_bins_thresh=None):
+    '''
+
+    The nominal bin count of a model grid, with None (no heterodyning) read as the model's own bin count.
+
+    Arguments
+    ------------------------------
+    fbins : numpy.ndarray
+    	(N_bins + 1,) model bin centres.
+    n_bins_thresh : int or None
+    	Recorded nominal bin count, or None. (Default: None)
+
+    Returns
+    ------------------------------
+    n_bins_thresh : int
+    	The nominal bin count.
+
+    '''
+    return np.asarray(fbins).size - 1 if n_bins_thresh is None else int(n_bins_thresh)
 
 
 @dataclass
@@ -337,36 +420,98 @@ def _row_plan(key, rows):
 
 
 def _simulate_rows(k_gal, rows, Ns, fbins, prefilter_snr, max_binaries_per_batch, widths=None, state=None,
-                   progress=False, capacity_fracs=None, devices=None):
-    '''Per-row N_res and S_gw on fbins[1:] via jax_population.forward_galaxies, and its info dict.'''
+                   progress=False, capacity_fracs=None, devices=None, n_bins_thresh=None):
+    '''
+
+    Per-row N_res and S_gw on fbins[1:] via jax_population.forward_galaxies: thresholded on the nominal grid of
+    n_bins_thresh bins, then heterodyned onto fbins (N_res summed, S_gw averaged over each bin's nominal bins).
+
+    Arguments
+    ------------------------------
+    k_gal : jax.Array
+    	Galaxy PRNG key (row i's galaxy is fold_in(k_gal, i)).
+    rows : numpy.ndarray
+    	(G, 8) contexts, CONTEXT_NAMES order.
+    Ns : numpy.ndarray
+    	(G,) binaries per galaxy.
+    fbins : numpy.ndarray
+    	(N_bins + 1,) model (output) bin centres.
+    prefilter_snr : float or None
+    	Per-bin pre-filter cut.
+    max_binaries_per_batch : float or None
+    	Drawn binaries per jitted batch; None fills the GPU's free memory.
+    widths : dict or None
+    	Tier-0 batch widths for forward_galaxies. (Default: None)
+    state : object or None
+    	forward_galaxies' state on the output grid (e.g. a _RunState). (Default: None)
+    progress : bool
+    	Show forward_galaxies' progress bars. (Default: False)
+    capacity_fracs : tuple or None
+    	Survivor-buffer tiers; None uses jax_population.CAPACITY_FRACS. (Default: None)
+    devices : None, int or list
+    	Devices to run on (jax_population.resolve_devices). (Default: None)
+    n_bins_thresh : int or None
+    	Nominal (thresholding) bin count, a multiple of N_bins; None thresholds on fbins. (Default: None)
+
+    Returns
+    ------------------------------
+    nres_f : numpy.ndarray
+    	(G, N_bins) int32 resolved counts per model bin.
+    psd : numpy.ndarray
+    	(G, N_bins) foreground PSD S_gw per model bin [1/Hz], the mean over its nominal bins.
+    info : dict
+    	forward_galaxies' info.
+
+    '''
     from ..sim import jax_population as jp
-    consts, bounds = _forward_consts(fbins)
+    fbins_t, r = thresh_fbins(fbins, n_bins_thresh)
+    consts, bounds = _forward_consts(fbins_t)
     nres_f, fg, info = jp.forward_galaxies(k_gal, np.arange(len(Ns)), rows[:, :N_POP], Ns, rows[:, 6], consts, bounds,
                                            widths=widths, prefilter_snr=prefilter_snr,
                                            capacity_fracs=jp.CAPACITY_FRACS if capacity_fracs is None else capacity_fracs,
                                            max_binaries_per_batch=max_binaries_per_batch, state=state,
-                                           progress=progress, devices=devices)
-    return nres_f[:, 1:].astype(np.int32), fg[:, 1:]*consts[4], info
+                                           progress=progress, devices=devices, heterodyne_r=r)
+    ## fg sums r nominal bins' power; duration_eff/r = 1/(coarse bin width) makes it the mean nominal PSD
+    return nres_f[:, 1:].astype(np.int32), fg[:, 1:]*(consts[4]/r), info
 
 
-def simulate(key, contexts, n_real, fbins, prefilter_snr=1.0, max_binaries_per_batch=None, devices=None, progress=False):
+def simulate(key, contexts, n_real, fbins, prefilter_snr=1.0, max_binaries_per_batch=None, devices=None, progress=False,
+             n_bins_thresh=None):
     '''
-    n_real realizations of the forward model at each context row, via jax_population.forward_galaxies.
+
+    n_real realizations of the forward model at each context row, via jax_population.forward_galaxies,
+    thresholded on n_bins_thresh nominal bins and heterodyned onto fbins.
 
     Arguments
-    -----------
-    key : JAX PRNG key.
-    contexts (array) : Shape (P, 8), CONTEXT_NAMES order.
-    n_real (int) : Realizations per context.
-    fbins (array) : Model bin centres (model_fbins).
-    prefilter_snr (float) : Per-bin pre-filter cut (see jax_thresholding); must be <= every rho_thresh.
-    max_binaries_per_batch (float) : Drawn binaries per jitted batch; None fills the GPU's free memory.
-    devices : Devices to run on (jax_population.resolve_devices); default all local devices.
-    progress (bool) : Show forward_galaxies' progress bar and log the run's size and time.
+    ------------------------------
+    key : jax.Array
+    	JAX PRNG key.
+    contexts : numpy.ndarray
+    	(P, 8) contexts, CONTEXT_NAMES order.
+    n_real : int
+    	Realizations per context.
+    fbins : numpy.ndarray
+    	(N_bins + 1,) model bin centres (count_fbins).
+    prefilter_snr : float or None
+    	Per-bin pre-filter cut (see jax_thresholding); must be <= every rho_thresh. (Default: 1.0)
+    max_binaries_per_batch : float or None
+    	Drawn binaries per jitted batch; None fills the GPU's free memory. (Default: None)
+    devices : None, int or list
+    	Devices to run on (jax_population.resolve_devices); None for all local devices. (Default: None)
+    progress : bool
+    	Show forward_galaxies' progress bar and log the run's size and time. (Default: False)
+    n_bins_thresh : int or None
+    	Nominal (thresholding) bin count, a multiple of N_bins; None thresholds on fbins. (Default: None)
 
     Returns
-    -----------
-    nres_f (P, n_real, Nf'), psd (P, n_real, Nf') on fbins[1:], and N_tot (P, n_real).
+    ------------------------------
+    nres_f : numpy.ndarray
+    	(P, n_real, N_bins) resolved counts on fbins[1:].
+    psd : numpy.ndarray
+    	(P, n_real, N_bins) foreground PSD on fbins[1:] [1/Hz].
+    ntot : numpy.ndarray
+    	(P, n_real) binaries per galaxy.
+
     '''
     contexts = np.asarray(contexts, dtype=np.float64)
     P = contexts.shape[0]
@@ -376,7 +521,7 @@ def simulate(key, contexts, n_real, fbins, prefilter_snr=1.0, max_binaries_per_b
         logger.info("simulating %d galaxies (%d contexts x %d realizations, %.3g binaries)", rows.shape[0], P, n_real,
                     float(Ns.sum()))
     nres_f, psd, info = _simulate_rows(k_gal, rows, Ns, fbins, prefilter_snr, max_binaries_per_batch, devices=devices,
-                                       progress=progress)
+                                       progress=progress, n_bins_thresh=n_bins_thresh)
     if progress:
         logger.info("simulated %d galaxies in %s", rows.shape[0], format_seconds(info['seconds']))
     return nres_f.reshape(P, n_real, -1), psd.reshape(P, n_real, -1), Ns.reshape(P, n_real)
@@ -406,8 +551,12 @@ class _RunState:
         self.new = not os.path.exists(plan)
         if not self.new:
             d = np.load(plan)
+            ## plans from before heterodyning have no n_bins_thresh: they thresholded on fbins itself
+            saved = {k: d[k] for k in d.files}
+            if 'n_bins_thresh' not in saved and 'fbins' in saved:
+                saved['n_bins_thresh'] = np.asarray(saved['fbins'].size - 1)
             for k, v in settings.items():
-                if k not in d.files or not np.array_equal(d[k], np.asarray(v), equal_nan=True):
+                if k not in saved or not np.array_equal(saved[k], np.asarray(v), equal_nan=True):
                     raise ValueError("{} was made with different settings ({}); use a new chunk_dir".format(self.dir, k))
         for name, dtype, per_bin in self.ARRAYS:
             path = os.path.join(self.dir, name + '.npy')
@@ -435,17 +584,49 @@ class _RunState:
 
 
 def draw_training_set(n_draws, n_real, fbins, seed, prefilter_snr=1.0, max_binaries_per_batch=None, chunk_dir=None,
-                      capacity_fracs=None, progress=True, devices=None):
+                      capacity_fracs=None, progress=True, devices=None, n_bins_thresh=None):
     '''
+
     TrainingSet of n_draws hyperprior draws x n_real realizations (rows ordered draw-major). Row i
     has N_tot ~ Poisson(lambda_tot) and galaxy key fold_in(k_gal, i), both from the seed, so the set
-    depends only on the seed and settings (including jax_population.DRAW_CHUNK), not on batching or
-    the GPU. Galaxies are drawn in chunks, pre-filtered per bin at prefilter_snr (at most RHO_MIN,
-    the bottom of rho_thresh's prior), and run grouped by chunk count in batches sized to the GPU's
+    depends only on the seed and settings (including jax_population.DRAW_CHUNK), not on batching, the
+    GPU or the grid. Galaxies are drawn in chunks, pre-filtered per bin at prefilter_snr (at most RHO_MIN,
+    the bottom of rho_thresh's prior), thresholded on n_bins_thresh nominal bins and heterodyned on device
+    onto fbins (N_res summed, S_gw averaged), and run grouped by chunk count in batches sized to the GPU's
     free memory (or max_binaries_per_batch drawn binaries); see jax_population.forward_galaxies.
     With chunk_dir, results are written there batch by batch (_RunState), and a rerun with the same
-    settings resumes where the last one stopped, on any GPUs. devices (jax_population.resolve_devices)
-    selects the GPUs to spread batches over; the default is every visible one.
+    settings resumes where the last one stopped, on any GPUs.
+
+    Arguments
+    ------------------------------
+    n_draws : int
+    	Hyperprior draws.
+    n_real : int
+    	Realizations per draw.
+    fbins : numpy.ndarray
+    	(N_bins + 1,) model (output) bin centres (count_fbins).
+    seed : int
+    	Seed of the contexts, N_tot and galaxy keys.
+    prefilter_snr : float or None
+    	Per-bin pre-filter cut, at most RHO_MIN. (Default: 1.0)
+    max_binaries_per_batch : float or None
+    	Drawn binaries per jitted batch; None fills the GPU's free memory. (Default: None)
+    chunk_dir : str or None
+    	Directory of the resumable state; None keeps results in memory. (Default: None)
+    capacity_fracs : tuple or None
+    	Survivor-buffer tiers; None uses jax_population.CAPACITY_FRACS. (Default: None)
+    progress : bool
+    	Show progress bars. (Default: True)
+    devices : None, int or list
+    	GPUs to spread batches over (jax_population.resolve_devices); None for every visible one. (Default: None)
+    n_bins_thresh : int or None
+    	Nominal (thresholding) bin count, a multiple of N_bins; None thresholds on fbins. (Default: None)
+
+    Returns
+    ------------------------------
+    ts : TrainingSet
+    	The set on fbins, with meta['n_bins_thresh'] the nominal bin count.
+
     '''
     from .. import backend
     from ..sim import jax_population as jp
@@ -461,6 +642,9 @@ def draw_training_set(n_draws, n_real, fbins, seed, prefilter_snr=1.0, max_binar
     rows = np.repeat(contexts, n_real, axis=0)
     Ns, k_gal = _row_plan(jax.random.key(seed), rows)
     G, Nf = Ns.size, np.asarray(fbins).size
+    ## checked before any state is written; the nominal count is recorded even without heterodyning
+    thresh_fbins(fbins, n_bins_thresh)
+    n_bins_thresh = n_bins_thresh_of(fbins, n_bins_thresh)
     state = None
     if chunk_dir is None:
         logger.info("no chunk_dir: this run keeps results in memory and cannot be resumed")
@@ -468,7 +652,7 @@ def draw_training_set(n_draws, n_real, fbins, seed, prefilter_snr=1.0, max_binar
         settings = dict(context=contexts, ntot=Ns, n_real=n_real, seed=seed, fbins=np.asarray(fbins, dtype=np.float64),
                         prefilter_snr=np.nan if prefilter_snr is None else float(prefilter_snr),
                         capacity_fracs=np.array([np.nan if f is None else f for f in capacity_fracs]),
-                        draw_chunk=jp.DRAW_CHUNK, chunk_growth=jp.CHUNK_GROWTH)
+                        draw_chunk=jp.DRAW_CHUNK, chunk_growth=jp.CHUNK_GROWTH, n_bins_thresh=n_bins_thresh)
         state = _RunState(chunk_dir, G, Nf, settings)
         todo = np.asarray(state.next_tier) != jp.DONE
         if state.new:
@@ -482,8 +666,9 @@ def draw_training_set(n_draws, n_real, fbins, seed, prefilter_snr=1.0, max_binar
                         "continuing at tier %d", chunk_dir, k, G, 100*(1 - Ns[todo].sum()/max(Ns.sum(), 1)),
                         int(np.sum(np.asarray(state.next_tier) > 0)), int(np.asarray(state.next_tier)[todo].min()))
     nres_f, psd, info = _simulate_rows(k_gal, rows, Ns, fbins, prefilter_snr, max_binaries_per_batch,
-                                       state=state, progress=progress, capacity_fracs=capacity_fracs, devices=devices)
-    meta = dict(n_draws=n_draws, n_real=n_real, seed=seed, prefilter_snr=prefilter_snr,
+                                       state=state, progress=progress, capacity_fracs=capacity_fracs, devices=devices,
+                                       n_bins_thresh=n_bins_thresh)
+    meta = dict(n_draws=n_draws, n_real=n_real, seed=seed, prefilter_snr=prefilter_snr, n_bins_thresh=n_bins_thresh,
                 capacity_fracs=list(capacity_fracs), max_binaries_per_batch=max_binaries_per_batch,
                 widths={str(k): v for k, v in info['widths'].items()}, width_checks=info['width_checks'],
                 compiles=info['compiles'],

@@ -656,3 +656,106 @@ def test_saved_best_and_final_weights(tmp_path, small_set, monkeypatch):
     json.dump(meta, open(tmp_path/'emulator.json', 'w'))
     with pytest.raises(ValueError, match="retrain"):
         flows.BandedFlowEmulator.load(tmp_path)
+
+
+# =============================================================================
+# Heterodyning: thresholding on a nominal grid, results on a coarser one
+# =============================================================================
+
+## 5 model bins on 0.1-0.6 mHz, each 5 nominal bins of FBINS' 25
+COARSE = flows.count_fbins(1e-4, 6e-4, 5)
+R = 5
+
+
+def test_count_fbins_and_the_nominal_grid_behind_a_coarse_one():
+    assert_allclose(flows.count_fbins(1e-4, 6e-4, 25), FBINS, rtol=1e-12, atol=0)
+    fine, r = flows.thresh_fbins(COARSE, 25)
+    assert r == R and fine.size == 26
+    ## every model-bin edge is a nominal-bin edge (upper edges fbins + fbin/2; bin 0's is fmin)
+    edges = lambda fb: fb + 0.5*(fb[1] - fb[0])
+    assert_allclose(edges(fine)[::R], edges(COARSE), rtol=1e-12, atol=0)
+    same, r1 = flows.thresh_fbins(COARSE, None)
+    assert r1 == 1
+    assert_array_equal(same, COARSE)
+    assert flows.thresh_fbins(COARSE, 5)[1] == 1
+    with pytest.raises(ValueError, match="whole multiple"):
+        flows.thresh_fbins(COARSE, 12)
+    assert flows.n_bins_thresh_of(COARSE) == 5 and flows.n_bins_thresh_of(COARSE, 25) == 25
+
+
+def test_heterodyne_keeps_bin_0_and_sums_groups():
+    x = np.arange(2*13, dtype=np.float64).reshape(2, 13)
+    out = jp.heterodyne(x, 3, np)
+    assert out.shape == (2, 5)
+    assert_array_equal(out[:, 0], x[:, 0])
+    assert_array_equal(out[:, 1:], x[:, 1:].reshape(2, 4, 3).sum(axis=-1))
+    assert_array_equal(np.asarray(jp.heterodyne(jnp.asarray(x), 3)), out)
+    assert jp.heterodyne(x, 1, np) is x
+    with pytest.raises(ValueError, match="groups of 5"):
+        jp.heterodyne(x, 5, np)
+
+
+def test_forward_galaxies_heterodyned_on_device_matches_the_nominal_results():
+    edges, Sn, rx = forward_consts()
+    consts = (edges, Sn, rx, flows.DURATION, 1/DELF)
+    thetas = np.stack([FIDUCIAL]*CHUNK_NS.size)
+    key, idx = jax.random.key(6), np.arange(CHUNK_NS.size)
+    nres_f, fg, _ = jp.forward_galaxies(key, idx, thetas, CHUNK_NS, 7.0, consts, BOUNDS, K=CHUNK_K)
+    nres_c, fg_c, _ = jp.forward_galaxies(key, idx, thetas, CHUNK_NS, 7.0, consts, BOUNDS, K=CHUNK_K, heterodyne_r=R)
+    assert nres_c.shape == fg_c.shape == (CHUNK_NS.size, 1 + (FBINS.size - 1)//R)
+    assert nres_f.sum() > 0
+    assert_array_equal(nres_c, jp.heterodyne(nres_f, R, np))
+    ## foreground sums use an atomic segment_sum (~1e-16 run to run)
+    assert_allclose(fg_c, jp.heterodyne(fg, R, np), rtol=1e-12, atol=0)
+    with pytest.raises(ValueError, match="groups of 4"):
+        jp.forward_galaxies(key, idx, thetas, CHUNK_NS, 7.0, consts, BOUNDS, K=CHUNK_K, heterodyne_r=4)
+
+
+def test_heterodyned_training_set_is_the_nominal_one_summed_and_averaged(tmp_path, cheap_lambda):
+    fine = flows.thresh_fbins(COARSE, 25)[0]
+    ts_f = flows.draw_training_set(8, 2, fine, seed=11, progress=False)
+    ts_c = flows.draw_training_set(8, 2, COARSE, seed=11, progress=False, n_bins_thresh=25)
+    assert ts_c.nres_f.shape == ts_c.psd.shape == (16, 5)
+    assert ts_f.meta['n_bins_thresh'] == 25 and ts_c.meta['n_bins_thresh'] == 25
+    assert_array_equal(ts_c.context, ts_f.context)
+    assert_array_equal(ts_c.ntot, ts_f.ntot)
+    ## N_res summed and S_gw averaged over each model bin's nominal bins
+    assert_array_equal(ts_c.nres_f, ts_f.nres_f.reshape(16, 5, R).sum(axis=-1))
+    assert_allclose(ts_c.psd, ts_f.psd.reshape(16, 5, R).mean(axis=-1), rtol=1e-12, atol=0)
+    assert_array_equal(ts_c.fbins, COARSE)
+
+    ## a resumable run refuses a chunk_dir made on another nominal grid
+    kw = dict(progress=False, chunk_dir=tmp_path/"run")
+    flows.draw_training_set(8, 2, COARSE, seed=11, n_bins_thresh=25, **kw)
+    with pytest.raises(ValueError, match="different settings"):
+        flows.draw_training_set(8, 2, COARSE, seed=11, **kw)
+
+
+def test_plans_from_before_heterodyning_resume_as_unheterodyned(tmp_path, cheap_lambda):
+    kw = dict(progress=False, chunk_dir=tmp_path/"run")
+    full = flows.draw_training_set(6, 2, COARSE, seed=12, **kw)
+    ## rewrite the plan without n_bins_thresh, as runs before heterodyning saved it
+    plan = dict(np.load(tmp_path/"run"/"plan.npz"))
+    del plan['n_bins_thresh']
+    np.savez(tmp_path/"run"/"plan.npz", **plan)
+    again = flows.draw_training_set(6, 2, COARSE, seed=12, **kw)
+    assert again.meta['simulated_galaxies'] == 0
+    assert_array_equal(again.nres_f, full.nres_f)
+    with pytest.raises(ValueError, match="different settings"):
+        flows.draw_training_set(6, 2, COARSE, seed=12, n_bins_thresh=25, **kw)
+
+
+def test_emulators_keep_their_nominal_bin_count(tmp_path, small_set):
+    ts = small_set[0]
+    ts = flows.TrainingSet(ts.context, ts.nres_f, ts.psd, ts.ntot, ts.fbins, dict(ts.meta, n_bins_thresh=50))
+    em, _ = flows.train_emulator(ts, bands=flows.make_bands(ts.fs, bins_per_band=10), n_epochs=1, progress=False,
+                                 flow_kwargs=SMALL_ZUKO)
+    assert em.n_bins_thresh == 50
+    em.save(tmp_path)
+    assert flows.BandedFlowEmulator.load(tmp_path).n_bins_thresh == 50
+    ## saves from before heterodyning have none
+    import json
+    meta = json.load(open(tmp_path/'emulator.json'))
+    del meta['n_bins_thresh']
+    json.dump(meta, open(tmp_path/'emulator.json', 'w'))
+    assert flows.BandedFlowEmulator.load(tmp_path).n_bins_thresh is None

@@ -70,7 +70,8 @@ def main(args):
         nres_f, psd = d['nres_f'], d['psd']
     else:
         t0 = time.time()
-        nres_f, psd, _ = fd.simulate(jax.random.key(args.seed), contexts, args.n_sim, ts.fbins, progress=not args.quiet)
+        nres_f, psd, _ = fd.simulate(jax.random.key(args.seed), contexts, args.n_sim, ts.fbins, progress=not args.quiet,
+                                     n_bins_thresh=ts.meta.get('n_bins_thresh'))
         np.savez(sim_path, nres_f=nres_f, psd=psd)
         logger.info("simulated the validation points in %s (cached in %s)", format_seconds(time.time() - t0), sim_path)
 
@@ -97,11 +98,13 @@ def main(args):
             row = dict(config=cname, base=bname, **cfg['train'])
             ## training, band by band
             if base == 'zuko':
-                em = flows.BandedFlowEmulator(bands, ts.fbins, **cfg['zuko']).to(args.device)
+                em = flows.BandedFlowEmulator(bands, ts.fbins, n_bins_thresh=ts.meta.get('n_bins_thresh'),
+                                              **cfg['zuko']).to(args.device)
                 trainer = flows.train_band_flow
                 row['params_per_band'] = [int(sum(p.numel() for p in f.flow.parameters())) for f in em.flows]
             else:
-                em = flax_flows.BandedFlowEmulator(bands, ts.fbins, seed=args.seed, dtype=dtype, **cfg['flax'])
+                em = flax_flows.BandedFlowEmulator(bands, ts.fbins, seed=args.seed, dtype=dtype,
+                                                   n_bins_thresh=ts.meta.get('n_bins_thresh'), **cfg['flax'])
                 trainer = flax_flows.train_band_flow
                 row['params_per_band'] = em.n_params()
             band_s, hist = [], []

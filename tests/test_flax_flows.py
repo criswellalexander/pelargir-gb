@@ -521,6 +521,28 @@ def test_v4_save_load_keeps_the_cutoff_and_slab_shape(tmp_path):
     assert_array_equal(em2.log_prob(c, N, S), em.log_prob(c, N, S))
 
 
+def test_save_load_keeps_the_nominal_bin_count(tmp_path, monkeypatch):
+    '''n_bins_thresh round-trips; saves from before heterodyning load with None, and train_emulator takes the set's.'''
+    ts = zero_set(200)
+    em = fitted_emulator(ts, n_bins_thresh=40)
+    assert em.n_bins_thresh == 40
+    em.save(tmp_path)
+    assert fd.load_emulator(tmp_path).n_bins_thresh == 40
+    import json
+    with open(tmp_path/'emulator.json') as fh:
+        meta = json.load(fh)
+    del meta['n_bins_thresh']
+    with open(tmp_path/'emulator.json', 'w') as fh:
+        json.dump(meta, fh)
+    assert fd.load_emulator(tmp_path).n_bins_thresh is None
+    ts.meta['n_bins_thresh'] = 30
+    ## training replaced by the transform fit alone
+    monkeypatch.setattr(ff, 'train_band_flow',
+                        lambda f, c, N, S, **kw: (f.fit_transforms(c, N, S, np.random.default_rng(0)), {})[1])
+    em2, _ = ff.train_emulator(ts, bands=fd.make_bands(ts.fs, bins_per_band=5), progress=False)
+    assert em2.n_bins_thresh == 30
+
+
 def test_v3_saves_load_as_the_offset_mode(tmp_path):
     '''A v3 save (no cutoff or slab shape) loads as 'offset' with a uniform slab, same densities.'''
     import json

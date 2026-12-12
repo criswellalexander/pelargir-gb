@@ -31,7 +31,8 @@ import zuko
 from ..log_utils import progress_bar, format_seconds
 
 from .data import (CONTEXT_NAMES, N_POP, RHO_MIN, LAMBDA_RANGE, HYPERPRIOR, DEFAULT_FMIN, DEFAULT_FMAX,
-                        DEFAULT_FBIN, DEFAULT_BINS_PER_BAND, DURATION, sample_context, model_fbins, FrequencyBand,
+                        DEFAULT_FBIN, DEFAULT_BINS_PER_BAND, DURATION, sample_context, model_fbins, count_fbins,
+                        thresh_fbins, n_bins_thresh_of, FrequencyBand,
                         make_bands, TrainingSet, band_view, simulate, draw_training_set,
                         _standardizer, gauss_legendre_01, quadrature_convergence, load_emulator, split_by_draw,
                         context_draws, sobol_01, qmc_convergence, log10_shifted, unshift, slab_top, in_slab,
@@ -418,14 +419,33 @@ def train_band_flow(flow, context, N, S, n_epochs=500, batch_size=4096, lr=1e-4,
 
 class BandedFlowEmulator(torch.nn.Module):
     '''
+
     One BandFlow per band; the population-conditional density of (N_res per band, S_gw per bin)
     is the product over bands.
+
+    Arguments
+    ------------------------------
+    bands : list of flows.data.FrequencyBand
+    	Bands on fbins[1:].
+    fbins : numpy.ndarray
+    	(N_bins + 1,) model bin centres.
+    n_bins_thresh : int or None
+    	Nominal (thresholding) bin count of the training set, heterodyned onto fbins; None for a set
+    	thresholded on fbins itself (and emulators saved before heterodyning). (Default: None)
+    **flow_kwargs
+    	BandFlow arguments (architecture).
+
+    Returns
+    ------------------------------
+    None
+
     '''
 
-    def __init__(self, bands, fbins, **flow_kwargs):
+    def __init__(self, bands, fbins, n_bins_thresh=None, **flow_kwargs):
         super().__init__()
         self.bands = bands
         self.fbins = np.asarray(fbins)
+        self.n_bins_thresh = None if n_bins_thresh is None else int(n_bins_thresh)
         self.flow_kwargs = flow_kwargs
         self.flows = torch.nn.ModuleList([BandFlow(b, **flow_kwargs) for b in bands])
 
@@ -504,8 +524,8 @@ class BandedFlowEmulator(torch.nn.Module):
 
         '''
         os.makedirs(directory, exist_ok=True)
-        meta = dict(flow_base='zuko', format=_FORMAT, fbins=self.fbins.tolist(), bands=[b.to_dict() for b in self.bands],
-                    flow_kwargs=self.flows[0].arch(), context_names=CONTEXT_NAMES)
+        meta = dict(flow_base='zuko', format=_FORMAT, fbins=self.fbins.tolist(), n_bins_thresh=self.n_bins_thresh,
+                    bands=[b.to_dict() for b in self.bands], flow_kwargs=self.flows[0].arch(), context_names=CONTEXT_NAMES)
         with open(os.path.join(directory, 'emulator.json'), 'w') as fh:
             json.dump(meta, fh, indent=1)
         state = self.state_dict()
@@ -550,7 +570,7 @@ class BandedFlowEmulator(torch.nn.Module):
         fbins = np.asarray(meta['fbins'])
         bands = [FrequencyBand(b['index'], b['start'], b['stop'], fbins[1:][b['start']:b['stop']])
                  for b in meta['bands']]
-        em = cls(bands, fbins, **meta['flow_kwargs'])
+        em = cls(bands, fbins, n_bins_thresh=meta.get('n_bins_thresh'), **meta['flow_kwargs'])
         state = torch.load(os.path.join(directory, name), map_location=device)
         ## v2 saves predate the floor and slab buffers (the floor = 0, log10 S_gw transform), v3 saves the
         ## cutoff and slab-shape buffers (the 'offset' mode with a uniform slab)
@@ -591,7 +611,8 @@ def train_emulator(ts, bands=None, device='cpu', flow_kwargs=None, **train_kwarg
 
     '''
     bands = make_bands(ts.fs) if bands is None else bands
-    em = BandedFlowEmulator(bands, ts.fbins, **(flow_kwargs or {})).to(device)
+    em = BandedFlowEmulator(bands, ts.fbins, n_bins_thresh=ts.meta.get('n_bins_thresh'),
+                            **(flow_kwargs or {})).to(device)
     draws = ts.draw_index
     histories = []
     for f in progress_bar(em.flows, desc='bands', unit='band', enabled=train_kwargs.get('progress', True)):
