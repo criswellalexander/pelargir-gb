@@ -208,6 +208,11 @@ def initial_values(post, model, strategy='map', num_chains=4, seed=0, jitter=0.0
     return {name: jnp.asarray(v) for name, v in init.items()}, info
 
 
+def _mcmc_init(init, num_chains):
+    '''initial_values's init as numpyro's MCMC takes it: it vmaps over (strips) the chain axis only if num_chains > 1.'''
+    return init if num_chains > 1 else {name: v[0] for name, v in init.items()}
+
+
 def _map_unconstrained(model, args, u0, steps, lr, seed, progress=False):
     '''
 
@@ -320,7 +325,10 @@ def run_nuts(post, num_warmup=500, num_samples=500, num_chains=4, init='map', se
              target_accept_prob=0.8, max_tree_depth=10, chain_method='vectorized', progress=True, **init_kwargs):
     '''
 
-    Joint NUTS on a FlowPosterior.
+    Joint NUTS on the population analysis with hierarchical low priors. 
+    
+    Note on reproducability: on GPU a seed gives bit-identical chains only with the environment variable set
+    XLA_FLAGS=--xla_gpu_deterministic_ops=true: otherwise the scatter-add in the resolved-GB term's gradient varies in the last bits run to run, and NUTS turns that into different chains.
 
     Arguments
     ------------------------------
@@ -365,7 +373,8 @@ def run_nuts(post, num_warmup=500, num_samples=500, num_chains=4, init='map', se
     mcmc = MCMC(kernel, num_warmup=num_warmup, num_samples=num_samples, num_chains=num_chains,
                 chain_method=chain_method, progress_bar=progress, jit_model_args=True)
     t0 = time.time()
-    mcmc.run(jax.random.key(seed + 1), model_args(post), init_params=init_params, extra_fields=EXTRA_FIELDS)
+    mcmc.run(jax.random.key(seed + 1), model_args(post), init_params=_mcmc_init(init_params, num_chains),
+             extra_fields=EXTRA_FIELDS)
     samples = mcmc.get_samples(group_by_chain=True)
     jax.block_until_ready(samples)
     t_run = time.time() - t0
@@ -423,7 +432,7 @@ def time_warmup(post, num_warmup, num_chains=4, init='truth', seed=0, dense_mass
     mcmc = MCMC(kernel, num_warmup=num_warmup, num_samples=1, num_chains=num_chains, chain_method=chain_method,
                 progress_bar=False, jit_model_args=True)
     t0 = time.time()
-    mcmc.warmup(jax.random.key(seed + 1), model_args(post), init_params=init_params, extra_fields=('num_steps',),
-                collect_warmup=True)
+    mcmc.warmup(jax.random.key(seed + 1), model_args(post), init_params=_mcmc_init(init_params, num_chains),
+                extra_fields=('num_steps',), collect_warmup=True)
     steps = np.asarray(mcmc.get_extra_fields(group_by_chain=True)['num_steps'])
     return time.time() - t0, steps
