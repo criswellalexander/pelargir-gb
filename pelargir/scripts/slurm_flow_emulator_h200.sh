@@ -60,9 +60,9 @@ N_DRAWS=${N_DRAWS:-500000}     ## hyperprior draws
 N_REAL=${N_REAL:-10}            ## realizations per draw
 FMIN=${FMIN:-1e-4}
 FMAX=${FMAX:-1e-2}               ## 10 mHz, the noise floor
-N_BINS=${N_BINS:-495}            ## model (heterodyned) bins on [FMIN, FMAX]: 2e-5 Hz, 99 bands of 5 (S_gw = 0 bins kept)
+N_BINS=${N_BINS:-1000}            ## model (heterodyned) bins on [FMIN, FMAX]
 ## nominal bins the thresholding runs on, a multiple of N_BINS (heterodyned onto N_BINS on the GPU); empty: N_BINS
-N_BINS_THRESH=${N_BINS_THRESH:-}
+N_BINS_THRESH=${N_BINS_THRESH:-10000}
 SEED=${SEED:-1}
 ## drawn binaries (galaxies x chunks x DRAW_CHUNK) per jitted batch; empty fills 80% of the free memory
 MAX_BINARIES=${MAX_BINARIES:-}
