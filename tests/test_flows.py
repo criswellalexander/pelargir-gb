@@ -759,3 +759,25 @@ def test_emulators_keep_their_nominal_bin_count(tmp_path, small_set):
     del meta['n_bins_thresh']
     json.dump(meta, open(tmp_path/'emulator.json', 'w'))
     assert flows.BandedFlowEmulator.load(tmp_path).n_bins_thresh is None
+
+
+# =============================================================================
+# Training-set plots
+# =============================================================================
+
+def test_training_set_plots_are_written_with_few_draws_and_zeros(tmp_path, small_set):
+    from pelargir.scripts import make_training_set_plots as plots
+    ts = small_set[0]
+    psd = ts.psd.copy()
+    psd[:, -3:] = 0.0                       ## zero-foreground bins sit on the floor
+    rows = np.flatnonzero(ts.draw_index < 4)
+    few = flows.TrainingSet(ts.context[rows], ts.nres_f[rows], psd[rows], ts.ntot[rows], ts.fbins,
+                            dict(ts.meta, n_draws=4))
+    paths = plots.make_plots(few, str(tmp_path/"plots"), seed=1)
+    assert [os.path.basename(p) for p in paths] == ['spec_range.png', 'spec_draws.png']
+    assert all(os.path.getsize(p) > 0 for p in paths)
+    assert plots.default_plot_dir('/a/b/train.npz') == '/a/b/train_plots'
+    ## the standalone script on a saved set
+    few.save(tmp_path/"few.npz")
+    plots.cli([str(tmp_path/"few.npz"), '--clip_val', '1e-42', '-q'])
+    assert os.path.exists(tmp_path/"few_plots"/"spec_draws.png")

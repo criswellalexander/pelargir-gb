@@ -6,12 +6,14 @@ S_gw = 0 are kept, the flows model log10(S_gw + C)). Each galaxy is thresholded 
 (a multiple of n_bins; default n_bins) and heterodyned on the GPU onto the model bins: N_res summed and S_gw
 averaged over each model bin's nominal bins. Runs on the jax backend; batches are sized to the GPU's free memory unless
 --max_binaries_per_batch is given. Set JAX_COMPILATION_CACHE_DIR to reuse compiled kernels across runs.
+Once the set is saved, make_training_set_plots writes its diagnostic plots to <stem>_plots/ (or --plot_dir)
+unless --no_plots is given.
 
 Usage (with pelargir installed; or run this file with python)
 -----
     pelargir-make-flow-set out.npz [--n_draws 3200] [--n_real 5] [--fmin 1e-4] [--fmax 1e-2]
                                      [--n_bins 495] [--n_bins_thresh N] [--seed 1] [--max_binaries_per_batch N]
-                                     [--chunk_dir chunks/]
+                                     [--chunk_dir chunks/] [--no_plots] [--plot_dir train_plots/]
                                      [--n_devices N]
 """
 import os
@@ -51,6 +53,16 @@ def main(args):
           "{} compiles, {} overflow reruns)".format(ts.context.shape[0], args.outfile, ts.meta['seconds'], n_sim,
                                                     ts.meta['resumed_galaxies'], 1e3*ts.meta['seconds']/max(n_sim, 1),
                                                     ts.meta['compiles'], ts.meta['overflow_reruns']))
+    if args.no_plots:
+        return
+    from pelargir.scripts import make_training_set_plots as plots
+    plot_dir = plots.default_plot_dir(args.outfile) if args.plot_dir is None else args.plot_dir
+    ## the set is already saved, so a plotting failure is reported without failing the run
+    try:
+        with timed(logger, f"plotting the training set to {plot_dir}"):
+            plots.make_plots(ts, plot_dir)
+    except Exception:
+        logger.exception("plotting the training set failed; rerun make_training_set_plots on %s", args.outfile)
 
 
 def cli(argv=None):
@@ -74,6 +86,9 @@ def cli(argv=None):
                              "the GPU's free memory (galaxies are drawn in chunks, so memory doesn't grow with N).")
     parser.add_argument('--n_devices', type=int, default=None,
                         help="GPUs to spread batches over (one worker thread each). Default: every visible GPU.")
+    parser.add_argument('--no_plots', action='store_true', help="Skip the diagnostic plots (make_training_set_plots).")
+    parser.add_argument('--plot_dir', type=str, default=None,
+                        help="Directory of the diagnostic plots. Default: <stem>_plots/ beside outfile.")
     add_verbosity_args(parser)
     main(parser.parse_args(argv))
 

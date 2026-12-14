@@ -46,6 +46,7 @@ pelargir-run = "pelargir.scripts.run_pelargir:main"
 pelargir-make-flow-set = "pelargir.scripts.make_flow_training_set:cli"
 pelargir-train-flows = "pelargir.scripts.train_flow_emulator:cli"
 pelargir-validate-flows = "pelargir.scripts.validate_flow_emulator:cli"
+pelargir-make-training-set-plots = "pelargir.scripts.make_training_set_plots:cli"
 
 [project.urls]
 Repository = "https://github.com/criswellalexander/pelargir-gb"
