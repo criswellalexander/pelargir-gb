@@ -774,10 +774,12 @@ def test_training_set_plots_are_written_with_few_draws_and_zeros(tmp_path, small
     few = flows.TrainingSet(ts.context[rows], ts.nres_f[rows], psd[rows], ts.ntot[rows], ts.fbins,
                             dict(ts.meta, n_draws=4))
     paths = plots.make_plots(few, str(tmp_path/"plots"), seed=1)
-    assert [os.path.basename(p) for p in paths] == ['spec_range.png', 'spec_draws.png']
+    assert [os.path.basename(p) for p in paths] == ['spec_range.png', 'spec_draws.png', 'nres_range.png',
+                                                     'nres_draws.png']
     assert all(os.path.getsize(p) > 0 for p in paths)
     assert plots.default_plot_dir('/a/b/train.npz') == '/a/b/train_plots'
     ## the standalone script on a saved set
     few.save(tmp_path/"few.npz")
     plots.cli([str(tmp_path/"few.npz"), '--clip_val', '1e-42', '-q'])
-    assert os.path.exists(tmp_path/"few_plots"/"spec_draws.png")
+    for name in ('spec_range', 'spec_draws', 'nres_range', 'nres_draws'):
+        assert os.path.getsize(tmp_path/"few_plots"/(name + ".png")) > 0

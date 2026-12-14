@@ -5,9 +5,13 @@ set is saved, or on its own on any saved set:
   spec_range.png   median and central 95% of S_gw over every row (all draws and realizations pooled), over
                    the LISA noise, with the fraction of rows on the floor per bin below
   spec_draws.png   2 x 5 panels, each every realization of one seeded-random hyperprior draw
+  nres_range.png   median and central 95% of the resolved count N_res per model bin over every row
+  nres_draws.png   2 x 5 panels (the draws of spec_draws.png), each realization's N_res per bin as a step histogram
 
 S_gw is plotted as max(S_gw, clip_val): values at or below clip_val (exact zeros included) sit on a dotted
-floor line, so zero-foreground bins stay visible on the log axis. Both figures span 0.1-10 mHz.
+floor line, so zero-foreground bins stay visible on the log axis. N_res is plotted on a linear axis. Every
+figure spans 0.1-10 mHz on a log frequency axis. The N_res figures are labelled with the total N_res across
+the band, median and central 95% (nearest-rank percentiles) over all rows or over a draw's realizations.
 
 Usage
 -----
@@ -178,11 +182,127 @@ def plot_spec_draws(path, fs, S_by_draw, contexts, draws, clip_val=CLIP_VAL):
     plt.close(fig)
 
 
+def total_nres_label(N, ax):
+    '''
+
+    Write N_res = median^{+upper}_{-lower} of the total resolved count across the band in the upper left of ax:
+    the median and central 95% interval over rows, as offsets from the median. Percentiles use
+    method='nearest', so all three are counts of actual rows (no interpolation).
+
+    Arguments
+    ------------------------------
+    N : numpy.ndarray
+    	(R, Nf') N_res per bin per row; each row's total is its sum over bins.
+    ax : matplotlib.axes.Axes
+    	Axes to label.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    lo, med, hi = np.percentile(np.sum(N, axis=1), [2.5, 50, 97.5], method='nearest')
+    ax.text(0.03, 0.95, r'$N_{{\rm res}} = {:d}^{{+{:d}}}_{{-{:d}}}$'.format(int(med), int(hi - med), int(med - lo)),
+            transform=ax.transAxes, ha='left', va='top', fontsize=11)
+
+
+def plot_nres_range(path, fs, N):
+    '''
+
+    nres_range.png: the median and central 95% interval of the resolved count per model bin over every row
+    (log frequency, linear count axis), labelled with the total N_res across the band (total_nres_label).
+
+    Arguments
+    ------------------------------
+    path : str
+    	Output file.
+    fs : numpy.ndarray
+    	(Nf',) model bin frequencies [Hz].
+    N : numpy.ndarray
+    	(R, Nf') N_res per bin per row.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    import matplotlib.pyplot as plt
+    q = np.percentile(N, [2.5, 50, 97.5], axis=0)
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    ax.fill_between(fs, q[0], q[2], color=COLOR, alpha=0.6, lw=0, label='95% interval', zorder=2)
+    ax.plot(fs, q[1], color=COLOR, label='median', zorder=3)
+    ax.set_xscale('log')
+    ax.set_xlim(FMIN, FMAX)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel('f [Hz]')
+    ax.set_ylabel(r'$N_{\rm res}$ per bin')
+    ax.set_title('{} training realizations'.format(N.shape[0]), fontsize=12)
+    ## the total-count label takes the upper left
+    total_nres_label(N, ax)
+    ax.legend(fontsize=9, loc='upper right')
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_nres_draws(path, fs, N_by_draw, contexts, draws):
+    '''
+
+    nres_draws.png: 2 x 5 panels, each a histogram in frequency of one hyperprior draw's resolved binaries, every
+    realization's N_res per bin as a step line; the count axes are not shared (N_res spans ~100x over the
+    lambda_tot prior), and unused panels are hidden. Each panel is labelled with its draw's total N_res across the
+    band over its realizations (total_nres_label).
+
+    Arguments
+    ------------------------------
+    path : str
+    	Output file.
+    fs : numpy.ndarray
+    	(Nf',) model bin frequencies [Hz].
+    N_by_draw : list of numpy.ndarray
+    	Per draw, (n_real, Nf') N_res per bin of its realizations; at most N_PANELS draws.
+    contexts : numpy.ndarray
+    	(n, 8) each draw's context, flows.data.CONTEXT_NAMES order.
+    draws : numpy.ndarray
+    	(n,) each draw's index, for the titles.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(5, 2, figsize=(11, 14), sharex=True)
+    for j, ax in enumerate(axes.flat):
+        if j >= len(N_by_draw):
+            ax.set_visible(False)
+            continue
+        for k, N in enumerate(N_by_draw[j]):
+            ax.step(fs, N, where='mid', color=COLOR, alpha=0.6, lw=0.8, label='realizations' if k == 0 else None)
+        ax.set_ylim(bottom=0)
+        ax.set_title(context_title(int(draws[j]), contexts[j]), fontsize=7.5)
+        ## over this draw's few realizations the 95% interval is close to their min-max
+        total_nres_label(N_by_draw[j], ax)
+        if j == 0:
+            ax.legend(fontsize=8, loc='upper right')
+    ax = axes.flat[0]
+    ax.set_xscale('log')
+    ax.set_xlim(FMIN, FMAX)
+    for ax in axes[-1]:
+        ax.set_xlabel('f [Hz]')
+    for ax in axes[:, 0]:
+        ax.set_ylabel(r'$N_{\rm res}$ per bin')
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def make_plots(ts, plot_dir, clip_val=CLIP_VAL, seed=0):
     '''
 
-    Write spec_range.png and spec_draws.png for a training set; the draws are min(10, n_draws) hyperprior
-    draws chosen at random with seed (rows grouped by TrainingSet.draw_index).
+    Write spec_range.png, spec_draws.png, nres_range.png and nres_draws.png for a training set; both draw
+    figures show the same min(10, n_draws) hyperprior draws, chosen at random with seed (rows grouped by
+    TrainingSet.draw_index).
 
     Arguments
     ------------------------------
@@ -198,7 +318,7 @@ def make_plots(ts, plot_dir, clip_val=CLIP_VAL, seed=0):
     Returns
     ------------------------------
     paths : list of str
-    	The two figures.
+    	The four figures: spec_range, spec_draws, nres_range, nres_draws.
 
     '''
     import matplotlib
@@ -206,17 +326,20 @@ def make_plots(ts, plot_dir, clip_val=CLIP_VAL, seed=0):
     from pelargir.utils import set_style
     set_style()
     os.makedirs(plot_dir, exist_ok=True)
-    S = np.asarray(ts.psd)
-    paths = [os.path.join(plot_dir, 'spec_range.png'), os.path.join(plot_dir, 'spec_draws.png')]
-    plot_spec_range(paths[0], ts.fs, S, clip_val)
+    S, N = np.asarray(ts.psd), np.asarray(ts.nres_f)
+    paths = [os.path.join(plot_dir, name + '.png') for name in ('spec_range', 'spec_draws', 'nres_range', 'nres_draws')]
 
     draw_index = ts.draw_index
     all_draws = np.unique(draw_index)
     draws = np.sort(np.random.default_rng(seed).choice(all_draws, size=min(N_PANELS, all_draws.size), replace=False))
     ## rows of a draw share its context
     rows = [np.flatnonzero(draw_index == d) for d in draws]
-    plot_spec_draws(paths[1], ts.fs, [S[r] for r in rows], np.stack([ts.context[r[0]] for r in rows]), draws,
-                    clip_val)
+    contexts = np.stack([ts.context[r[0]] for r in rows])
+
+    plot_spec_range(paths[0], ts.fs, S, clip_val)
+    plot_spec_draws(paths[1], ts.fs, [S[r] for r in rows], contexts, draws, clip_val)
+    plot_nres_range(paths[2], ts.fs, N)
+    plot_nres_draws(paths[3], ts.fs, [N[r] for r in rows], contexts, draws)
     return paths
 
 
