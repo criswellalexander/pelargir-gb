@@ -54,6 +54,16 @@ def test_toy_data_is_consistent_reproducible_and_round_trips(toy, tmp_path):
     assert loaded.sigma == toy.sigma and loaded.meta == toy.meta
 
 
+def test_toy_spectral_plot_is_written(toy, tmp_path):
+    from pelargir.scripts import make_flow_toy_data
+    make_flow_toy_data.plot_toy_spec(str(tmp_path/"toy_spec.png"), toy)
+    assert os.path.getsize(tmp_path/"toy_spec.png") > 0
+    ## zero-foreground bins sit on the floor line
+    zeros = fi.ToyData(**dict(vars(toy), truth_S=np.where(np.arange(toy.fs.size) >= toy.fs.size - 3, 0.0, toy.truth_S)))
+    make_flow_toy_data.plot_toy_spec(str(tmp_path/"zeros.png"), zeros)
+    assert os.path.getsize(tmp_path/"zeros.png") > 0
+
+
 def test_heterodyned_toy_data_is_the_nominal_galaxy_summed_averaged_and_collated():
     r = 5
     fine = fd.thresh_fbins(FBINS, 5*(FBINS.size - 1))[0]

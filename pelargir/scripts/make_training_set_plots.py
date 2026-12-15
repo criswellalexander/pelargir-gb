@@ -60,13 +60,14 @@ def default_plot_dir(path):
     return os.path.splitext(str(path))[0] + '_plots'
 
 
-def _noise_and_floor(ax, clip_val):
-    '''Draw the smooth LISA noise (dashed black, lowest z-order) and the dotted floor line on ax.'''
+def _noise_and_floor(ax, clip_val, fmin=FMIN, fmax=FMAX, floor=True):
+    '''Draw the smooth LISA noise on [fmin, fmax] (dashed black, lowest z-order) and, if floor, the dotted floor line.'''
     from pelargir.utils import lisa_noise_psd
-    f = np.geomspace(FMIN, FMAX, 2000)
+    f = np.geomspace(fmin, fmax, 2000)
     ax.loglog(f, lisa_noise_psd(f, cpu=True), ls='--', color='k', lw=1.0, label='LISA noise', zorder=0)
-    ax.axhline(clip_val, color='0.3', ls=':', lw=1, label=r'floor ($S_{\rm GW} \leq$ ' + '{:.0e})'.format(clip_val),
-               zorder=1)
+    if floor:
+        ax.axhline(clip_val, color='0.3', ls=':', lw=1,
+                   label=r'floor ($S_{\rm GW} \leq$ ' + '{:.0e})'.format(clip_val), zorder=1)
 
 
 def plot_spec_range(path, fs, S, clip_val=CLIP_VAL):
@@ -113,6 +114,27 @@ def plot_spec_range(path, fs, S, clip_val=CLIP_VAL):
     plt.close(fig)
 
 
+def context_label(context):
+    '''
+
+    Compact one-line TeX list of all 8 context values.
+
+    Arguments
+    ------------------------------
+    context : numpy.ndarray
+    	(8,) context, flows.data.CONTEXT_NAMES order (the last is log10 lambda_tot).
+
+    Returns
+    ------------------------------
+    label : str
+    	e.g. "$\\mu_m$=0.62, ..., $\\lambda$=1.2e+07".
+
+    '''
+    values = list(context[:-1]) + [10**context[-1]]
+    fmt = ['{:.2f}']*7 + ['{:.2g}']
+    return ', '.join('${}$={}'.format(n, f.format(v)) for n, f, v in zip(CONTEXT_TEX, fmt, values))
+
+
 def context_title(draw, context):
     '''
 
@@ -131,9 +153,7 @@ def context_title(draw, context):
     	e.g. "#12: $\\mu_m$=0.62, ..., $\\lambda$=1.2e+07".
 
     '''
-    values = list(context[:-1]) + [10**context[-1]]
-    fmt = ['{:.2f}']*7 + ['{:.2g}']
-    return '#{}: '.format(draw) + ', '.join('${}$={}'.format(n, f.format(v)) for n, f, v in zip(CONTEXT_TEX, fmt, values))
+    return '#{}: '.format(draw) + context_label(context)
 
 
 def plot_spec_draws(path, fs, S_by_draw, contexts, draws, clip_val=CLIP_VAL):
