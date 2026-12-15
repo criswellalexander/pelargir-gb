@@ -65,10 +65,20 @@ def main(args):
                               ('mlp_num_layers', args.mlp_layers)) if v is not None}
     with timed(logger, f"training {len(bands)} band flows"):
         if args.flow_base == 'zuko':
+            import torch
             from pelargir.flows import zuko_base as flows
+            dev = torch.device(args.device)
+            is_gpu = dev.type == 'cuda'
+            name = "{} ({})".format(dev, torch.cuda.get_device_name(dev)) if is_gpu else str(dev)
+            logger.info("Training normalizing flow on %s with device %s.", 'GPU' if is_gpu else 'CPU', name)
             em, histories = flows.train_emulator(ts, bands=bands, device=args.device, flow_kwargs=arch, **train)
         else:
             from pelargir.flows import flax_base as flax_flows
+            ## flax trains on JAX's default device (the first visible GPU, if any), whatever pelargir's array backend
+            dev = flax_flows.jax.devices()[0]
+            is_gpu = dev.platform == 'gpu'
+            name = "{} ({})".format(dev, dev.device_kind) if is_gpu else str(dev)
+            logger.info("Training normalizing flow on %s with device %s.", 'GPU' if is_gpu else 'CPU', name)
             em, histories = flax_flows.train_emulator(ts, bands=bands, flow_kwargs=dict(arch, dtype=args.dtype),
                                                       **train)
     em.save(args.outdir)
