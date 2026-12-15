@@ -775,11 +775,24 @@ def test_training_set_plots_are_written_with_few_draws_and_zeros(tmp_path, small
                             dict(ts.meta, n_draws=4))
     paths = plots.make_plots(few, str(tmp_path/"plots"), seed=1)
     assert [os.path.basename(p) for p in paths] == ['spec_range.png', 'spec_draws.png', 'nres_range.png',
-                                                     'nres_draws.png']
+                                                     'nres_draws.png', 'fiducial_sgw.png', 'fiducial_nres.png']
     assert all(os.path.getsize(p) > 0 for p in paths)
     assert plots.default_plot_dir('/a/b/train.npz') == '/a/b/train_plots'
     ## the standalone script on a saved set
     few.save(tmp_path/"few.npz")
     plots.cli([str(tmp_path/"few.npz"), '--clip_val', '1e-42', '-q'])
-    for name in ('spec_range', 'spec_draws', 'nres_range', 'nres_draws'):
+    for name in ('spec_range', 'spec_draws', 'nres_range', 'nres_draws', 'fiducial_sgw', 'fiducial_nres'):
         assert os.path.getsize(tmp_path/"few_plots"/(name + ".png")) > 0
+
+
+def test_nearest_draw_measures_distance_in_hyperprior_stds():
+    from pelargir.scripts import make_training_set_plots as plots
+    scale = np.array([flows.HYPERPRIOR[k].std() for k in flows.CONTEXT_NAMES])
+    fid = plots.FIDUCIAL_CONTEXT
+    ## draw 7 sits just off the fiducial point; the others are 1 prior std away in a single dimension
+    ctx = np.stack([fid + 0.1*scale] + [fid + np.eye(8)[i]*scale for i in range(8)])
+    draws = np.array([7, 0, 1, 2, 3, 4, 5, 6, 8])
+    assert plots.nearest_draw(np.repeat(ctx, 2, axis=0), np.repeat(draws, 2)) == 7
+    ## 1 std in rho_thresh beats 1.5 std in m_mu, though m_mu's raw offset (0.39) is far smaller than rho's (~1.9)
+    ctx = np.stack([fid + 1.5*np.eye(8)[0]*scale, fid + np.eye(8)[6]*scale])
+    assert plots.nearest_draw(ctx, np.array([0, 1])) == 1

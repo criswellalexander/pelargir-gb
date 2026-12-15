@@ -7,6 +7,9 @@ set is saved, or on its own on any saved set:
   spec_draws.png   2 x 5 panels, each every realization of one seeded-random hyperprior draw
   nres_range.png   median and central 95% of the resolved count N_res per model bin over every row
   nres_draws.png   2 x 5 panels (the draws of spec_draws.png), each realization's N_res per bin as a step histogram
+  fiducial_sgw.png   every realization's S_gw for the draw nearest the paper's fiducial case (FIDUCIAL_CONTEXT;
+                     distance in units of each hyperprior's standard deviation), as a spec_draws.png panel
+  fiducial_nres.png  the same draw's N_res per bin, as an nres_draws.png panel
 
 S_gw is plotted as max(S_gw, clip_val): values at or below clip_val (exact zeros included) sit on a dotted
 floor line, so zero-foreground bins stay visible on the log axis. N_res is plotted on a linear axis. Every
@@ -34,6 +37,8 @@ N_PANELS = 10
 CLIP_VAL = 1e-43
 ## compact TeX names of flows.data.CONTEXT_NAMES, in order
 CONTEXT_TEX = [r'\mu_m', r'\sigma_m', r'r_d', r'r_b', r'q', r'\alpha', r'\rho', r'\lambda']
+## Table 1 of arXiv:2604.03390, with the toy-data rho_thresh = 7 and lambda_tot = 1e7 (CONTEXT_NAMES order)
+FIDUCIAL_CONTEXT = np.array([0.6, 0.15, 3.31, 0.75, 0.33, 0.5, 7.0, 7.0])
 
 
 def default_plot_dir(path):
@@ -297,12 +302,129 @@ def plot_nres_draws(path, fs, N_by_draw, contexts, draws):
     plt.close(fig)
 
 
+def nearest_draw(context, draw_index, target=FIDUCIAL_CONTEXT):
+    '''
+
+    The hyperprior draw whose context is nearest target: Euclidean distance with each context dimension in units
+    of its flows.data.HYPERPRIOR standard deviation (lambda_tot as log10).
+
+    Arguments
+    ------------------------------
+    context : numpy.ndarray
+    	(R, 8) context per row, flows.data.CONTEXT_NAMES order.
+    draw_index : numpy.ndarray
+    	(R,) draw index per row.
+    target : numpy.ndarray
+    	(8,) context to match. (Default: FIDUCIAL_CONTEXT)
+
+    Returns
+    ------------------------------
+    draw : int
+    	Draw index of the nearest row.
+
+    '''
+    from pelargir.flows import data as fd
+    scale = np.array([fd.HYPERPRIOR[k].std() for k in fd.CONTEXT_NAMES])
+    dist = np.sum(((np.asarray(context) - target)/scale)**2, axis=1)
+    ## rows of a draw share its context, so the nearest row names the draw
+    return int(np.asarray(draw_index)[np.argmin(dist)])
+
+
+def fiducial_title(draw, context):
+    '''Title of the fiducial figures: "Fiducial population (<context_title>)".'''
+    return 'Fiducial population ({})'.format(context_title(draw, context))
+
+
+def plot_fiducial_sgw(path, fs, S, context, draw, clip_val=CLIP_VAL):
+    '''
+
+    fiducial_sgw.png: every realization of the draw nearest the fiducial case as a line of max(S_gw, clip_val)
+    over the LISA noise and the floor (a spec_draws.png panel on its own).
+
+    Arguments
+    ------------------------------
+    path : str
+    	Output file.
+    fs : numpy.ndarray
+    	(Nf',) model bin frequencies [Hz].
+    S : numpy.ndarray
+    	(n_real, Nf') S_gw of the draw's realizations [1/Hz].
+    context : numpy.ndarray
+    	(8,) the draw's context, flows.data.CONTEXT_NAMES order.
+    draw : int
+    	The draw's index, for the title.
+    clip_val : float
+    	Floor of the plotted S_gw [1/Hz]. (Default: CLIP_VAL)
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    _noise_and_floor(ax, clip_val)
+    for k, s in enumerate(S):
+        ax.plot(fs, np.maximum(s, clip_val), color=COLOR, alpha=0.6, lw=0.8,
+                label='realizations' if k == 0 else None, zorder=2)
+    ax.set_xlim(FMIN, FMAX)
+    ax.set_ylim(bottom=0.5*clip_val)
+    ax.set_xlabel('f [Hz]')
+    ax.set_ylabel(r'$S_{\rm GW}$ [1/Hz]')
+    ax.set_title(fiducial_title(draw, context), fontsize=7)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_fiducial_nres(path, fs, N, context, draw):
+    '''
+
+    fiducial_nres.png: every realization's N_res per bin of the draw nearest the fiducial case as a step line,
+    labelled with its total N_res across the band (an nres_draws.png panel on its own).
+
+    Arguments
+    ------------------------------
+    path : str
+    	Output file.
+    fs : numpy.ndarray
+    	(Nf',) model bin frequencies [Hz].
+    N : numpy.ndarray
+    	(n_real, Nf') N_res per bin of the draw's realizations.
+    context : numpy.ndarray
+    	(8,) the draw's context, flows.data.CONTEXT_NAMES order.
+    draw : int
+    	The draw's index, for the title.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    for k, n in enumerate(N):
+        ax.step(fs, n, where='mid', color=COLOR, alpha=0.6, lw=0.8, label='realizations' if k == 0 else None)
+    ax.set_xscale('log')
+    ax.set_xlim(FMIN, FMAX)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel('f [Hz]')
+    ax.set_ylabel(r'$N_{\rm res}$ per bin')
+    ax.set_title(fiducial_title(draw, context), fontsize=7)
+    total_nres_label(N, ax)
+    ax.legend(fontsize=8, loc='upper right')
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def make_plots(ts, plot_dir, clip_val=CLIP_VAL, seed=0):
     '''
 
-    Write spec_range.png, spec_draws.png, nres_range.png and nres_draws.png for a training set; both draw
-    figures show the same min(10, n_draws) hyperprior draws, chosen at random with seed (rows grouped by
-    TrainingSet.draw_index).
+    Write spec_range.png, spec_draws.png, nres_range.png, nres_draws.png, fiducial_sgw.png and fiducial_nres.png
+    for a training set; both draw figures show the same min(10, n_draws) hyperprior draws, chosen at random with
+    seed, and the fiducial figures the draw nearest FIDUCIAL_CONTEXT (rows grouped by TrainingSet.draw_index).
 
     Arguments
     ------------------------------
@@ -318,7 +440,7 @@ def make_plots(ts, plot_dir, clip_val=CLIP_VAL, seed=0):
     Returns
     ------------------------------
     paths : list of str
-    	The four figures: spec_range, spec_draws, nres_range, nres_draws.
+    	The six figures: spec_range, spec_draws, nres_range, nres_draws, fiducial_sgw, fiducial_nres.
 
     '''
     import matplotlib
@@ -327,7 +449,8 @@ def make_plots(ts, plot_dir, clip_val=CLIP_VAL, seed=0):
     set_style()
     os.makedirs(plot_dir, exist_ok=True)
     S, N = np.asarray(ts.psd), np.asarray(ts.nres_f)
-    paths = [os.path.join(plot_dir, name + '.png') for name in ('spec_range', 'spec_draws', 'nres_range', 'nres_draws')]
+    paths = [os.path.join(plot_dir, name + '.png') for name in ('spec_range', 'spec_draws', 'nres_range', 'nres_draws',
+                                                                'fiducial_sgw', 'fiducial_nres')]
 
     draw_index = ts.draw_index
     all_draws = np.unique(draw_index)
@@ -340,6 +463,12 @@ def make_plots(ts, plot_dir, clip_val=CLIP_VAL, seed=0):
     plot_spec_draws(paths[1], ts.fs, [S[r] for r in rows], contexts, draws, clip_val)
     plot_nres_range(paths[2], ts.fs, N)
     plot_nres_draws(paths[3], ts.fs, [N[r] for r in rows], contexts, draws)
+
+    d_fid = nearest_draw(ts.context, draw_index)
+    r = np.flatnonzero(draw_index == d_fid)
+    logger.info("draw %d is nearest the fiducial case: %s", d_fid, context_title(d_fid, ts.context[r[0]]))
+    plot_fiducial_sgw(paths[4], ts.fs, S[r], ts.context[r[0]], d_fid, clip_val)
+    plot_fiducial_nres(paths[5], ts.fs, N[r], ts.context[r[0]], d_fid)
     return paths
 
 
