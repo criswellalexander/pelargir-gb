@@ -86,6 +86,28 @@ def test_heterodyned_toy_data_is_the_nominal_galaxy_summed_averaged_and_collated
     assert_array_equal(np.bincount(k - 1, minlength=n), het.nres_f)
 
 
+def test_toy_population_rebuilds_the_dataset_galaxy_or_draws_a_new_one(toy, caplog):
+    '''toy_population rebuilds simulate_toy_data's galaxy from the seed (N_tot binaries holding every resolved one);
+    without the seed it draws a new realization of the true population (with a warning), of size N_tot if the
+    meta has it and Poisson(lambda_tot) otherwise.'''
+    import dataclasses
+    import logging
+    bounds = fd._forward_consts(FBINS)[1]
+    m_min, m_max, a_min, a_max, _ = bounds
+    theta_all, exact = fi.toy_population(toy, bounds)
+    assert exact and theta_all.shape == (toy.meta['N_tot'], 4)
+    assert np.all(np.isin(toy.theta_res, theta_all))
+    no_seed = dataclasses.replace(toy, meta={k: v for k, v in toy.meta.items() if k != 'seed'})
+    with caplog.at_level(logging.WARNING, logger='pelargir'):
+        new, exact = fi.toy_population(no_seed, bounds, seed=1)
+    assert not exact and new.shape == (toy.meta['N_tot'], 4) and 'new realization' in caplog.text
+    assert not np.all(np.isin(toy.theta_res[:, 0], new[:, 0]))
+    assert np.all((new[:, :2] >= m_min) & (new[:, :2] <= m_max)) and np.all((new[:, 3] >= a_min) & (new[:, 3] <= a_max))
+    no_meta = dataclasses.replace(toy, meta={})
+    new, exact = fi.toy_population(no_meta, bounds, seed=1)
+    assert not exact and new.shape[0] != toy.meta['N_tot'] and abs(new.shape[0] - LAMBDA) < 5*np.sqrt(LAMBDA)
+
+
 def test_posterior_needs_the_emulators_nominal_grid(toy, post):
     het = fi.ToyData(toy.fbins, toy.data_psd, toy.sigma, toy.noise_psd, toy.nres_f, toy.theta_res, toy.truth_theta,
                      toy.truth_S, dict(toy.meta, n_bins_thresh=5*(FBINS.size - 1)))
@@ -267,24 +289,42 @@ def test_spectrum_plots_handle_zero_foreground_bins(post, toy, tmp_path):
     assert s['zero_truth_bins'] == 2 and 0.4 < s['p_zero_at_zero_truth'] <= 0.6
 
 
-def test_run_end_plots_write_their_pngs(post, toy, tmp_path):
-    '''plot_loglike, plot_spectral_draws, plot_nres_predictive (on emulator draws) and plot_astro_posterior run on
-    near-truth draws as the flow scripts call them, and write their PNGs.'''
+@pytest.mark.parametrize('sampler', ['eryn', 'nuts'])
+def test_make_run_plots_writes_every_png(sampler, post, toy, tmp_path):
+    '''plot_flow_run.make_run_plots writes all nine end-of-run plots from an Eryn or a NUTS result built from
+    near-truth draws (two chains or walkers of ten).'''
+    import matplotlib
+    matplotlib.use('Agg')
+    from pelargir.scripts.plot_flow_run import make_run_plots
+    th, y = near_truth(post, 20)
+    S = fd.unshift(y, post.floor)
+    if sampler == 'eryn':
+        pytest.importorskip("eryn")
+        from pelargir.inference.flow_eryn import ErynResult
+        ## (steps, walkers) chains; two temperatures with the same T = 1 values
+        ln_like = np.asarray(post.ln_like(th, y)).reshape(10, 2)
+        ln_prior = np.asarray(fi.log_hyperprior(th)).reshape(10, 2)
+        res = ErynResult(th.reshape(10, 2, 8), y.reshape(10, 2, -1), np.stack([ln_like]*2, axis=1),
+                         np.stack([ln_prior]*2, axis=1), np.ones((10, 2)), dict(settings=dict(tempering='flow_prior')),
+                         S.reshape(10, 2, -1))
+    else:
+        pytest.importorskip("numpyro")
+        from pelargir.inference.flow_hmc import HMCResult
+        res = HMCResult(th.reshape(2, 10, 8), y.reshape(2, 10, -1), {}, {}, S.reshape(2, 10, -1))
+    make_run_plots(str(tmp_path), res, toy, post)
+    for name in ('corner', 'trace', 'spectrum', 'spectrum_x', 'loglike', 'spectral_draws', 'Nres_hist',
+                 'astro_distributions', 'data_spectrum'):
+        assert (tmp_path/(name + '.png')).stat().st_size > 0
+
+
+def test_astro_posterior_plot_without_the_full_population(post, toy, tmp_path):
+    '''plot_astro_posterior also runs without theta_all (curves on the prior-bound grids).'''
     import matplotlib
     matplotlib.use('Agg')
     from pelargir import plotting
-    th, y = near_truth(post, 20)
-    ln_like = np.asarray(post.ln_like(th, y)).reshape(2, 10)
-    plotting.plot_loglike(tmp_path/'loglike.png', ln_like, 'ln L (flow + data + resolved)')
-    plotting.plot_spectral_draws(tmp_path/'spectral_draws.png', toy.fs, fd.unshift(y, post.floor), ln_like.ravel(),
-                                 toy.data_psd, toy.noise_psd, toy.sigma, n_draws=15)
-    N_bands, _ = post.emulator.sample(th)
-    assert N_bands.shape == (20, len(post.emulator.bands)) and np.all(N_bands >= 0)
-    plotting.plot_nres_predictive(tmp_path/'Nres_hist.png', N_bands.sum(axis=1), int(toy.nres_f.sum()))
-    plotting.plot_astro_posterior(tmp_path/'astro_distributions.png', th, toy.theta_res, post.consts.bounds,
-                                  n_draws=15)
-    for name in ('loglike', 'spectral_draws', 'Nres_hist', 'astro_distributions'):
-        assert (tmp_path/(name + '.png')).stat().st_size > 0
+    th, _ = near_truth(post, 20)
+    plotting.plot_astro_posterior(tmp_path/'astro.png', th, toy.theta_res, post.consts.bounds, n_draws=15)
+    assert (tmp_path/'astro.png').stat().st_size > 0
 
 
 def test_offset_cutoff_slab_top_is_the_zero_threshold(post, post_cut, toy):

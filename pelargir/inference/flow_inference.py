@@ -30,6 +30,7 @@ The data follow run_pelargir: d is the unperturbed S_gw + S_n and sigma (0.1) is
 width. Every function is pure JAX, batched over rows (Eryn walkers) and differentiable (HMC).
 """
 import json
+import logging
 from dataclasses import dataclass, field
 from functools import partial
 from typing import NamedTuple
@@ -47,6 +48,8 @@ from ..flows import flax_base as ff
 from . import jax_likelihood as jl
 from ..sim import jax_population as jp
 from ..log_utils import progress_bar
+
+logger = logging.getLogger('pelargir')
 
 ## Table 1 of arXiv:2604.03390 (the paper's toy-model truth)
 FIDUCIAL = (0.6, 0.15, 3.31, 0.75, 0.33, 0.5)
@@ -200,6 +203,49 @@ def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e7, fbins=Non
                 sigma="natural-log width (run_pelargir)", duration=duration,
                 n_bins_thresh=fd.n_bins_thresh_of(fbins, n_bins_thresh))
     return ToyData(fbins, S_true + noise_m, float(sigma), noise_m, nres_f, theta_res, truth, S_true, meta)
+
+
+def toy_population(data, bounds, seed=0):
+    '''
+
+    The full (resolved + unresolved) binary population of a toy dataset. simulate_toy_data's galaxy is
+    deterministic in the dataset's seed, N_tot and true Lambda, so it is rebuilt exactly when the meta has
+    them and every resolved binary is in the rebuilt draw. Otherwise (older or hand-made files, or a draw
+    that no longer matches) a new realization from the true population is drawn instead, with a warning.
+
+    Arguments
+    ------------------------------
+    data : ToyData
+    	The dataset.
+    bounds : tuple
+    	(m_min, m_max, a_min, a_max, x0), jax_population.prior_bounds (as simulate_toy_data's).
+    seed : int
+    	Seed of a new realization's N_tot and galaxy draw (unused for an exact rebuild). (Default: 0)
+
+    Returns
+    ------------------------------
+    theta_all : numpy.ndarray
+    	(N_tot, 4) binaries' (m_1 [Msun], m_2 [Msun], d_L [kpc], a [AU]).
+    exact : bool
+    	Whether theta_all is the dataset's own realization.
+
+    '''
+    theta6 = np.asarray(data.truth_theta[:6], dtype=np.float64)
+    if 'seed' in data.meta and 'N_tot' in data.meta:
+        ## simulate_toy_data's key split: (N_tot, galaxy)
+        _, k_gal = jax.random.split(jax.random.key(int(data.meta['seed'])))
+        theta_all = np.asarray(jp.sample_galaxy_draw(k_gal, 0, theta6, int(data.meta['N_tot']), bounds)).T
+        ## the resolved state must be a subset of the draw (m_1 values are continuous, so an exact match suffices)
+        if np.all(np.isin(data.theta_res[:, 0], theta_all[:, 0])):
+            return theta_all, True
+        logger.warning("the rebuilt toy galaxy (seed %s) does not contain the dataset's resolved binaries; "
+                       "drawing a new realization of the true population instead", data.meta['seed'])
+    else:
+        logger.warning("the dataset's meta has no seed or N_tot, so its galaxy can't be rebuilt; drawing a new "
+                       "realization of the true population instead")
+    k_N, k_gal = jax.random.split(jax.random.key(seed))
+    N_tot = int(data.meta['N_tot']) if 'N_tot' in data.meta else int(jax.random.poisson(k_N, 10**data.truth_theta[7]))
+    return np.asarray(jp.sample_galaxy_draw(k_gal, 0, theta6, N_tot, bounds)).T, False
 
 
 # =============================================================================

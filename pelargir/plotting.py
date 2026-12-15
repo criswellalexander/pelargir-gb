@@ -1216,14 +1216,15 @@ def plot_nres_predictive(path, N_draws, N_obs, bins=30):
     plt.close(fig)
 
 
-def plot_astro_posterior(path, theta, theta_res, bounds, n_draws=1000, seed=0):
+def plot_astro_posterior(path, theta, theta_res, bounds, theta_all=None, all_label='All', n_draws=1000, seed=0):
     '''
 
-    Posterior conditional distributions of the binaries' (m_1, m_2, d_L, a) over the resolved binaries'
-    histograms (the flow counterpart of plot_astro_dists): one curve per posterior draw of the population
-    parameters, from the JAX marginals that jax_likelihood.gb_log_prior sums. The curves have their own
-    (hidden) y-axis: the resolved binaries are selection-biased (nearby, high frequency), so their histogram
-    can be far narrower than the population conditionals.
+    Posterior conditional distributions of the binaries' (m_1, m_2, d_L, a) over the full population's and the
+    resolved binaries' histograms (the flow counterpart of plot_astro_dists): one curve per posterior draw of
+    the population parameters, from the JAX marginals that jax_likelihood.gb_log_prior sums. All three share
+    one density axis, as plot_astro_dists, but its range is set by the full population and the curves only:
+    the resolved binaries are selection-biased (nearby, high frequency), so their histogram can be far
+    narrower and run off the top.
 
     Arguments
     ------------------------------
@@ -1235,6 +1236,11 @@ def plot_astro_posterior(path, theta, theta_res, bounds, n_draws=1000, seed=0):
     	(N_res, 4) resolved binaries' (m_1 [Msun], m_2 [Msun], d_L [kpc], a [AU]).
     bounds : tuple
     	(m_min, m_max, a_min, a_max, x0), jax_population.prior_bounds.
+    theta_all : numpy.ndarray or None
+    	(N_tot, 4) full population, as theta_res (flow_inference.toy_population); None leaves it out and sets the
+    	range from the curves alone. (Default: None)
+    all_label : str
+    	Legend label of the full population. (Default: 'All')
     n_draws : int
     	Most posterior draws drawn as curves, picked at random. (Default: 1000)
     seed : int
@@ -1255,6 +1261,7 @@ def plot_astro_posterior(path, theta, theta_res, bounds, n_draws=1000, seed=0):
     m_min, m_max, a_min, a_max, _ = bounds
     ## as plot_astro_dists: the distance axis stops at 25 kpc (the disk tail reaches much farther)
     dlmax = 25.0
+    ## without the full population the curves span the prior bounds
     grids = [np.linspace(m_min, m_max, 200), np.linspace(m_min, m_max, 200), np.linspace(1e-3, dlmax, 200),
              np.linspace(a_min, a_max, 200)]
     logpdfs = [lambda x: jl.truncnorm_logpdf(x, p.m_loc, p.m_scale, p.m_min, p.m_max),
@@ -1266,20 +1273,30 @@ def plot_astro_posterior(path, theta, theta_res, bounds, n_draws=1000, seed=0):
     alpha = min(0.3, max(0.02, 10/pick.size))
     fig, axes = plt.subplots(1, 4, figsize=(15, 3))
     for i, ax in enumerate(axes):
+        x, top = grids[i], 0.0
+        if theta_all is not None:
+            all_i = np.asarray(theta_all[:, i])
+            if i == 2:
+                all_i = all_i[all_i <= dlmax]
+            ## as plot_astro_dists, the curves and bins span the population's range
+            x = np.linspace(all_i.min(), all_i.max(), 200)
+            edges = np.linspace(x[0], x[-1], 31)
+            ## a density of the whole population (not renormalised after the d_L cut), as the curves are
+            dens = np.histogram(all_i, bins=edges)[0]/(theta_all.shape[0]*np.diff(edges))
+            ax.stairs(dens, edges, color='k', label=all_label)
+            top = dens.max()
         res_i = theta_res[:, i]
         if i == 2:
             res_i = res_i[res_i <= dlmax]
         ax.hist(res_i, density=True, bins=30, alpha=0.5, color='teal', label='Resolved')
-        x = grids[i]
         pdf = np.exp(np.asarray(logpdfs[i](jnp.asarray(x)[None, :])))                    ## (n_draws, 200)
-        ax_c = ax.twinx()
-        ax_c.add_collection(LineCollection([np.column_stack([x, row]) for row in pdf], color='mediumorchid',
-                                           alpha=alpha, lw=1, rasterized=True))
-        ax_c.autoscale_view()
-        ax_c.set_ylim(bottom=0)
+        ax.add_collection(LineCollection([np.column_stack([x, row]) for row in pdf], color='mediumorchid',
+                                         alpha=alpha, lw=1, rasterized=True))
+        ## the range: the population histogram or the 99th percentile of the curves' peaks, whichever is higher
+        ax.set_ylim(0, 1.1*max(top, np.percentile(pdf.max(axis=1), 99)))
+        ax.set_xlim((0, dlmax) if i == 2 else (x[0], x[-1]))
         ax.set_xlabel(names[i])
         ax.set_yticks([])
-        ax_c.set_yticks([])
     ## legend on the rightmost panel only
     handles, _ = axes[-1].get_legend_handles_labels()
     handles.append(Line2D([0], [0], color='mediumorchid', lw=2, label='Posterior conditionals'))
