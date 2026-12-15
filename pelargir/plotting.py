@@ -6,7 +6,8 @@ Created on Wed Oct 15 10:15:04 2025
 @author: Alexander W. Criswell
 
 Plotting methods, including those shared by the flow toy-model samplers (plot_corner, plot_trace,
-plot_spectrum, plot_spectrum_x, plot_corner_compare).
+plot_spectrum, plot_spectrum_x, plot_loglike, plot_spectral_draws, plot_nres_predictive, plot_astro_posterior,
+plot_corner_compare).
 """
 
 import numpy as np
@@ -900,8 +901,9 @@ def plot_astro_dists(ensemble,datadict,gbprior_obj,plot_true=False,model_name='m
 
 ## ---------------------------------------------------------------------------------------------------
 ## Flow toy-model sampler plots (scripts/run_flow_hmc.py, scripts/run_flow_eryn.py): corner plots of the
-## context parameters (one sampler, or two overlaid), per-chain traces, and the S_gw posterior against the
-## truth, data and noise.
+## context parameters (one sampler, or two overlaid), per-chain traces of the parameters and the log likelihood,
+## the S_gw posterior against the truth, data and noise (quantiles and individual draws), the posterior predictive
+## N_res, and the posterior conditional distributions of the binaries' parameters.
 ## ---------------------------------------------------------------------------------------------------
 
 def plot_corner(path, theta, truth, names):
@@ -1091,6 +1093,197 @@ def plot_spectrum_x(path, fs, y, y_true, floor, cutoff_frac=0.0):
     ax.set_title(r'$x = \log_{10}(S_{\rm GW} + C)$, $C = $' + '{:.3g}'.format(floor) + ' 1/Hz'
                  + (r', $S_{\rm cut} = $' + '{:g}'.format(cutoff_frac) + r'$\,C$' if cutoff_frac > 0 else ''), fontsize=10)
     ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def plot_loglike(path, ln_like, ylabel):
+    '''
+
+    Per-chain traces of the log likelihood (the flow counterpart of plot_model_loglikes).
+
+    Arguments
+    ------------------------------
+    path : str
+    	Output file.
+    ln_like : numpy.ndarray
+    	(chains, draws) log likelihood of each draw (walkers in place of chains for Eryn).
+    ylabel : str
+    	Axis label naming the likelihood terms plotted (they differ between samplers and tempering options).
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.plot(np.asarray(ln_like).T, lw=0.6, alpha=0.8)
+    ax.set_xlabel('draw')
+    ax.set_ylabel(ylabel)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def plot_spectral_draws(path, fs, S, ln_like, data_psd, noise, sigma, n_draws=500, seed=0):
+    '''
+
+    Posterior draws of the total PSD S_gw + S_n over the data, coloured by log likelihood (the flow
+    counterpart of plot_spectra and plot_spectra_chains), with the noise and the data's 2 sigma band.
+
+    Arguments
+    ------------------------------
+    path : str
+    	Output file.
+    fs : numpy.ndarray
+    	(Nf',) bin frequencies [Hz].
+    S : numpy.ndarray
+    	(n, Nf') S_gw samples [1/Hz], >= 0 (chains flattened).
+    ln_like : numpy.ndarray
+    	(n,) log likelihood of each sample, the colour scale.
+    data_psd, noise : numpy.ndarray
+    	(Nf',) observed total PSD and noise PSD [1/Hz].
+    sigma : float
+    	Natural-log width of the log-normal data likelihood.
+    n_draws : int
+    	Most draws plotted, picked at random. (Default: 500)
+    seed : int
+    	Seed of the pick. (Default: 0)
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    S, ln_like, noise = np.asarray(S), np.asarray(ln_like), np.asarray(noise)
+    pick = np.random.default_rng(seed).choice(S.shape[0], size=min(n_draws, S.shape[0]), replace=False)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.set_xscale('log')
+    ax.set_yscale('log')
+    ## one (Nf', 2) polyline per draw, rasterized (hundreds of lines)
+    lines = LineCollection([np.column_stack([fs, noise + S[i]]) for i in pick], array=ln_like[pick], cmap='cool',
+                           alpha=0.5, lw=0.8, rasterized=True)
+    ax.add_collection(lines)
+    fig.colorbar(lines, ax=ax, label='ln L')
+    ax.plot(fs, noise, c='slategrey', ls='--', label='Noise')
+    ## the data likelihood is log-normal with natural-log width sigma
+    ax.fill_between(fs, data_psd*np.exp(-2*sigma), data_psd*np.exp(2*sigma), color='turquoise', alpha=0.5, lw=0,
+                    label=r'Data 2$\sigma$', zorder=-10)
+    ax.plot(fs, data_psd, c='teal', alpha=0.75, label='Data (total)')
+    ax.autoscale_view()
+    handles, _ = ax.get_legend_handles_labels()
+    handles.append(Line2D([0], [0], color=plt.get_cmap('cool')(0.5), label='Posterior draws'))
+    ax.legend(handles=handles, loc='upper right', fontsize=8)
+    ax.set_xlabel('f [Hz]')
+    ax.set_ylabel('PSD [1/Hz]')
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def plot_nres_predictive(path, N_draws, N_obs, bins=30):
+    '''
+
+    Posterior predictive distribution of the total resolved count against the observed count (the flow
+    counterpart of plot_Nres_hist): one emulator draw of N_res per posterior context.
+
+    Arguments
+    ------------------------------
+    path : str
+    	Output file.
+    N_draws : numpy.ndarray
+    	(n,) total N_res of each draw.
+    N_obs : int
+    	Observed total N_res.
+    bins : int
+    	Histogram bins. (Default: 30)
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    ax.hist(np.asarray(N_draws), bins=bins, alpha=0.8, color='mediumorchid', label='Posterior predictive')
+    ax.axvline(N_obs, ls='--', color='teal', label='Observed')
+    ax.set_xlabel(r'$N_{\rm res}$')
+    ax.set_ylabel('Count')
+    ax.set_title(r'Posterior predictive $N_{\rm res}$', fontsize=10)
+    ax.legend(fontsize=9)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def plot_astro_posterior(path, theta, theta_res, bounds, n_draws=1000, seed=0):
+    '''
+
+    Posterior conditional distributions of the binaries' (m_1, m_2, d_L, a) over the resolved binaries'
+    histograms (the flow counterpart of plot_astro_dists): one curve per posterior draw of the population
+    parameters, from the JAX marginals that jax_likelihood.gb_log_prior sums. The curves have their own
+    (hidden) y-axis: the resolved binaries are selection-biased (nearby, high frequency), so their histogram
+    can be far narrower than the population conditionals.
+
+    Arguments
+    ------------------------------
+    path : str
+    	Output file.
+    theta : numpy.ndarray
+    	(n, 8) context samples (chains flattened), CONTEXT_NAMES order; the first six condition the curves.
+    theta_res : numpy.ndarray
+    	(N_res, 4) resolved binaries' (m_1 [Msun], m_2 [Msun], d_L [kpc], a [AU]).
+    bounds : tuple
+    	(m_min, m_max, a_min, a_max, x0), jax_population.prior_bounds.
+    n_draws : int
+    	Most posterior draws drawn as curves, picked at random. (Default: 1000)
+    seed : int
+    	Seed of the pick. (Default: 0)
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    import jax.numpy as jnp
+    from .inference import jax_likelihood as jl
+    from .sim import jax_population as jp
+    theta, theta_res = np.asarray(theta), np.asarray(theta_res)
+    pick = np.random.default_rng(seed).choice(theta.shape[0], size=min(n_draws, theta.shape[0]), replace=False)
+    ## conditional prior parameters, each (n_draws, 1) against a (200,) grid
+    p = jp.conditional_params(jnp.asarray(theta[pick, :6])[:, None, :], bounds)
+    m_min, m_max, a_min, a_max, _ = bounds
+    ## as plot_astro_dists: the distance axis stops at 25 kpc (the disk tail reaches much farther)
+    dlmax = 25.0
+    grids = [np.linspace(m_min, m_max, 200), np.linspace(m_min, m_max, 200), np.linspace(1e-3, dlmax, 200),
+             np.linspace(a_min, a_max, 200)]
+    logpdfs = [lambda x: jl.truncnorm_logpdf(x, p.m_loc, p.m_scale, p.m_min, p.m_max),
+               lambda x: jl.truncnorm_logpdf(x, p.m_loc, p.m_scale, p.m_min, p.m_max),
+               lambda x: jl.mixture_logpdf(x, p.x0, p.r_bulge, p.rh_disk, p.q_bd),
+               lambda x: jl.powerlaw_logpdf(x, p.a_alpha, p.a_loc, p.a_scale)]
+    names = [r'$m_1$ [$M_{\odot}$]', r'$m_2$ [$M_{\odot}$]', r'$d_L$ [kpc]', r'$a$ [AU]']
+    ## faint enough that 1000 curves read as a density, but a few draws stay visible
+    alpha = min(0.3, max(0.02, 10/pick.size))
+    fig, axes = plt.subplots(1, 4, figsize=(15, 3))
+    for i, ax in enumerate(axes):
+        res_i = theta_res[:, i]
+        if i == 2:
+            res_i = res_i[res_i <= dlmax]
+        ax.hist(res_i, density=True, bins=30, alpha=0.5, color='teal', label='Resolved')
+        x = grids[i]
+        pdf = np.exp(np.asarray(logpdfs[i](jnp.asarray(x)[None, :])))                    ## (n_draws, 200)
+        ax_c = ax.twinx()
+        ax_c.add_collection(LineCollection([np.column_stack([x, row]) for row in pdf], color='mediumorchid',
+                                           alpha=alpha, lw=1, rasterized=True))
+        ax_c.autoscale_view()
+        ax_c.set_ylim(bottom=0)
+        ax.set_xlabel(names[i])
+        ax.set_yticks([])
+        ax_c.set_yticks([])
+    ## legend on the rightmost panel only
+    handles, _ = axes[-1].get_legend_handles_labels()
+    handles.append(Line2D([0], [0], color='mediumorchid', lw=2, label='Posterior conditionals'))
+    axes[-1].legend(handles=handles, loc='upper left', fontsize=8)
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)

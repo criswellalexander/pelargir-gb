@@ -267,6 +267,26 @@ def test_spectrum_plots_handle_zero_foreground_bins(post, toy, tmp_path):
     assert s['zero_truth_bins'] == 2 and 0.4 < s['p_zero_at_zero_truth'] <= 0.6
 
 
+def test_run_end_plots_write_their_pngs(post, toy, tmp_path):
+    '''plot_loglike, plot_spectral_draws, plot_nres_predictive (on emulator draws) and plot_astro_posterior run on
+    near-truth draws as the flow scripts call them, and write their PNGs.'''
+    import matplotlib
+    matplotlib.use('Agg')
+    from pelargir import plotting
+    th, y = near_truth(post, 20)
+    ln_like = np.asarray(post.ln_like(th, y)).reshape(2, 10)
+    plotting.plot_loglike(tmp_path/'loglike.png', ln_like, 'ln L (flow + data + resolved)')
+    plotting.plot_spectral_draws(tmp_path/'spectral_draws.png', toy.fs, fd.unshift(y, post.floor), ln_like.ravel(),
+                                 toy.data_psd, toy.noise_psd, toy.sigma, n_draws=15)
+    N_bands, _ = post.emulator.sample(th)
+    assert N_bands.shape == (20, len(post.emulator.bands)) and np.all(N_bands >= 0)
+    plotting.plot_nres_predictive(tmp_path/'Nres_hist.png', N_bands.sum(axis=1), int(toy.nres_f.sum()))
+    plotting.plot_astro_posterior(tmp_path/'astro_distributions.png', th, toy.theta_res, post.consts.bounds,
+                                  n_draws=15)
+    for name in ('loglike', 'spectral_draws', 'Nres_hist', 'astro_distributions'):
+        assert (tmp_path/(name + '.png')).stat().st_size > 0
+
+
 def test_offset_cutoff_slab_top_is_the_zero_threshold(post, post_cut, toy):
     '''
     For 'offset-cutoff' S_gw = 0 up to x_top = log10(C + S_cut), not log10 C: y in (log10 C, x_top] gives the same data

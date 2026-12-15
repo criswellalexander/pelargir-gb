@@ -7,6 +7,11 @@ Writes to outdir:
 - samples.npz (flow_eryn.ErynResult)
 - summary.json (per-parameter mean, std, 90% interval and whether it holds the truth, autocorrelation times and ESS, move and swap acceptance, the final ladder, timings, and (with --gibbs) the HMC block's per-temperature acceptance, step sizes, steps per transition and divergences)
 - corner.png, trace.png, spectrum.png (S_gw: quantiles, P(S_gw = 0) per bin, residual in noise units), spectrum_x.png (x - x_true, x = log10(S_gw + C))
+- loglike.png (T = 1 log likelihood per walker: data + resolved terms under flow_prior tempering, flow + data + resolved
+  under 'all'), spectral_draws.png (posterior S_gw + S_n draws over the data, coloured by that log likelihood),
+  Nres_hist.png (posterior predictive total N_res, one emulator draw at each of up to 2000 posterior contexts, against
+  the observed count), astro_distributions.png (posterior conditional m_1, m_2, d_L, a over the resolved binaries) and
+  data_spectrum.png (the dataset, as make_flow_toy_data plots it)
   For 'offset-cutoff' emulators S_gw = 0 means S_gw <= S_cut = cutoff_frac*C: true S_gw <= S_cut counts as 0, and the
   summary and plots read P(S_gw <= S_cut).
 - with --compare: another run's samples.npz (NUTS or Eryn), compare.png, and each parameter's mean difference in that run's posterior standard deviations.
@@ -61,6 +66,7 @@ def main(args):
     from pelargir.inference import flow_inference as fi
     from pelargir.inference import flow_eryn as fe
     from pelargir import plotting as fp
+    from pelargir.scripts.make_flow_toy_data import plot_toy_spec
     from pelargir.utils import set_style
     set_style()
     os.makedirs(args.outdir, exist_ok=True)
@@ -141,6 +147,25 @@ def main(args):
                          data.noise_psd, s_cut)
         fp.plot_spectrum_x(os.path.join(args.outdir, 'spectrum_x.png'), data.fs, flat_y, np.asarray(post.truth[1])[0],
                            post.floor, post.cutoff_frac)
+    with timed(logger, "log-likelihood, spectral-draw, N_res and astrophysical-distribution plots"):
+        ## T = 1 stored likelihood per walker: under flow_prior tempering the flow term is in the prior
+        terms = 'data + resolved' if args.tempering == 'flow_prior' else 'flow + data + resolved'
+        ln_like = res.log_like[:, 0].T
+        fp.plot_loglike(os.path.join(args.outdir, 'loglike.png'), ln_like, 'ln L ({})'.format(terms))
+        ## flattened in the same (steps, walkers) order as flat_S
+        fp.plot_spectral_draws(os.path.join(args.outdir, 'spectral_draws.png'), data.fs, flat_S,
+                               res.log_like[:, 0].ravel(), data.data_psd, data.noise_psd, data.sigma, seed=args.seed)
+        ## posterior predictive N_res: one emulator draw of the per-band counts at each of up to 2000 contexts
+        pick = np.random.default_rng(args.seed).choice(n_steps*W, size=min(2000, n_steps*W), replace=False)
+        N_bands, _ = em.sample(flat_th[pick])
+        fp.plot_nres_predictive(os.path.join(args.outdir, 'Nres_hist.png'), N_bands.sum(axis=1), int(data.nres_f.sum()))
+        fp.plot_astro_posterior(os.path.join(args.outdir, 'astro_distributions.png'), flat_th, data.theta_res,
+                                post.consts.bounds, seed=args.seed)
+        ## the dataset's own plot (as make_flow_toy_data writes it); older files lack the seed and N_tot it shows
+        if 'seed' in data.meta and 'N_tot' in data.meta:
+            plot_toy_spec(os.path.join(args.outdir, 'data_spectrum.png'), data)
+        else:
+            logger.warning("the dataset's meta has no seed or N_tot; skipping data_spectrum.png")
     label = 'Eryn + HMC' if args.gibbs else 'Eryn'
     if args.compare:
         other = np.load(args.compare)

@@ -7,7 +7,11 @@ Writes to outdir: samples.npz (flow_hmc.HMCResult); summary.json (per-parameter 
 intervals and whether they contain the truth, divergences, tree depths, step sizes, timings, and the
 quadrature error of the chosen n_quad on posterior draws, and the S_gw summary: truth coverage and
 P(S_gw = 0)); corner.png, trace.png, spectrum.png (S_gw: quantiles, P(S_gw = 0) per bin, residual in
-noise units) and spectrum_x.png (x - x_true, x = log10(S_gw + C)). For 'offset-cutoff' emulators S_gw = 0
+noise units) and spectrum_x.png (x - x_true, x = log10(S_gw + C)); loglike.png (ln L = flow + data + resolved terms
+per chain), spectral_draws.png (posterior S_gw + S_n draws over the data, coloured by ln L), Nres_hist.png (posterior
+predictive total N_res, one emulator draw at each of up to 2000 posterior contexts, against the observed count),
+astro_distributions.png (posterior conditional m_1, m_2, d_L, a over the resolved binaries) and data_spectrum.png
+(the dataset, as make_flow_toy_data plots it). For 'offset-cutoff' emulators S_gw = 0
 means S_gw <= S_cut = cutoff_frac*C: true S_gw <= S_cut counts as 0, and the summary and plots read P(S_gw <= S_cut).
 --time_only K instead times K warmup iterations (against 2, to remove compile time) and projects the
 full run's cost.
@@ -55,7 +59,9 @@ def main(args):
     from pelargir.flows import data as fd
     from pelargir.inference import flow_inference as fi
     from pelargir.inference import flow_hmc as fh
-    from pelargir.plotting import plot_corner, plot_trace, plot_spectrum, plot_spectrum_x
+    from pelargir.plotting import (plot_corner, plot_trace, plot_spectrum, plot_spectrum_x, plot_loglike,
+                                   plot_spectral_draws, plot_nres_predictive, plot_astro_posterior)
+    from pelargir.scripts.make_flow_toy_data import plot_toy_spec
     from pelargir.utils import set_style
     set_style()
     os.makedirs(args.outdir, exist_ok=True)
@@ -132,6 +138,23 @@ def main(args):
                       data.noise_psd, s_cut)
         plot_spectrum_x(os.path.join(args.outdir, 'spectrum_x.png'), data.fs, flat_y, np.asarray(post.truth[1])[0],
                         post.floor, post.cutoff_frac)
+    with timed(logger, "log-likelihood, spectral-draw, N_res and astrophysical-distribution plots"):
+        ## ln L = ln_post less the analytic hyperprior (flow + data + resolved terms; no further flow evaluation)
+        ln_like = ln_post - np.asarray(fi.log_hyperprior(flat_th)).reshape(C, D)
+        plot_loglike(os.path.join(args.outdir, 'loglike.png'), ln_like, 'ln L (flow + data + resolved)')
+        plot_spectral_draws(os.path.join(args.outdir, 'spectral_draws.png'), data.fs, flat_S, ln_like.ravel(),
+                            data.data_psd, data.noise_psd, data.sigma, seed=args.seed)
+        ## posterior predictive N_res: one emulator draw of the per-band counts at each of up to 2000 contexts
+        pick = np.random.default_rng(args.seed).choice(C*D, size=min(2000, C*D), replace=False)
+        N_bands, _ = em.sample(flat_th[pick])
+        plot_nres_predictive(os.path.join(args.outdir, 'Nres_hist.png'), N_bands.sum(axis=1), int(data.nres_f.sum()))
+        plot_astro_posterior(os.path.join(args.outdir, 'astro_distributions.png'), flat_th, data.theta_res,
+                             post.consts.bounds, seed=args.seed)
+        ## the dataset's own plot (as make_flow_toy_data writes it); older files lack the seed and N_tot it shows
+        if 'seed' in data.meta and 'N_tot' in data.meta:
+            plot_toy_spec(os.path.join(args.outdir, 'data_spectrum.png'), data)
+        else:
+            logger.warning("the dataset's meta has no seed or N_tot; skipping data_spectrum.png")
     for n, p in params.items():
         print("{:>18}: truth {:.4g}, mean {:.4g} +- {:.3g}, 90% [{:.4g}, {:.4g}] {}, R-hat {:.3f}, ESS {:.0f}".format(
             n, p['truth'], p['mean'], p['std'], p['q05'], p['q95'], 'ok' if p['truth_in_90'] else 'MISS', p['r_hat'],
