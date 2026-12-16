@@ -64,6 +64,21 @@ def test_toy_spectral_plot_is_written(toy, tmp_path):
     assert os.path.getsize(tmp_path/"zeros.png") > 0
 
 
+def test_toy_truth_from_args():
+    '''make_flow_toy_data's truth: the defaults (Table 1, rho 7, lambda_tot 1e6), all eight from --params, a single
+    option over the defaults, and usage errors for --params with a single option or with the wrong count.'''
+    from pelargir.scripts.make_flow_toy_data import parse_args
+    assert parse_args(['out.npz']).truth == (fi.FIDUCIAL, 7.0, 1e6)
+    vals = (0.5, 0.2, 4.0, 0.6, 0.4, 0.8, 8.0, 2e6)
+    assert parse_args(['out.npz', '--params', ','.join(map(str, vals))]).truth == (vals[:6], 8.0, 2e6)
+    assert parse_args(['out.npz', '--m_mu', '0.3']).truth == ((0.3,) + fi.FIDUCIAL[1:], 7.0, 1e6)
+    assert parse_args(['out.npz', '--lambda_tot', '3e6', '--rho', '9']).truth == (fi.FIDUCIAL, 9.0, 3e6)
+    for bad in (['--params', ','.join(map(str, vals)), '--rho', '8'], ['--params', ','.join(map(str, vals[:7]))],
+                ['--params', 'a,b,c,d,e,f,g,h']):
+        with pytest.raises(SystemExit):
+            parse_args(['out.npz'] + bad)
+
+
 def test_heterodyned_toy_data_is_the_nominal_galaxy_summed_averaged_and_collated():
     r = 5
     fine = fd.thresh_fbins(FBINS, 5*(FBINS.size - 1))[0]

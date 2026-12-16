@@ -137,7 +137,7 @@ class ToyData:
                    d['truth_theta'], d['truth_S'], json.loads(str(d['meta'])))
 
 
-def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e7, fbins=None, seed=150914, sigma=0.1,
+def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e6, fbins=None, seed=150914, sigma=0.1,
                       n_bins_thresh=None):
     '''
 
@@ -154,7 +154,7 @@ def simulate_toy_data(theta6=FIDUCIAL, rho_thresh=7.0, lambda_tot=1e7, fbins=Non
     rho_thresh : float
     	True SNR threshold. (Default: 7.0)
     lambda_tot : float
-    	Rate of N_tot ~ Poisson(lambda_tot). (Default: 1e7)
+    	Rate of N_tot ~ Poisson(lambda_tot). (Default: 1e6, the N of arXiv:2604.03390 Sec. IV)
     fbins : numpy.ndarray or None
     	Model bin centres; None uses flows.data.model_fbins(). (Default: None)
     seed : int
